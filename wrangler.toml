@@ -20,5 +20,24 @@ database_name = "http-inspector"
 database_id = "df8d0c2f-58ea-4583-9de9-aa787866ff3e"
 migrations_dir = "migrations"
 
+# Live webhook inbox: the hook handler writes the full message to D1 and
+# sends only the ids through this queue. The consumer reads the row from D1
+# and pushes a note to the browsers watching that inbox.
+[[queues.producers]]
+binding = "WEBHOOK_QUEUE"
+queue = "http-inspector-webhooks"
+
+[[queues.consumers]]
+queue = "http-inspector-webhooks"
+max_batch_size = 10
+
+[[durable_objects.bindings]]
+name = "INBOX_DO"
+class_name = "InboxRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["InboxRoom"]
+
 [vars]
 BASE_URL = "https://http.avenash-kumar.com"

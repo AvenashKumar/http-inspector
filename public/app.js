@@ -2,6 +2,12 @@ const $ = (id) => document.getElementById(id);
 let lastResult = null;
 let lastRequest = null;
 let inboxId = null;
+let hookPollTimer = null;
+let hookPollBusy = false;
+let lastHookKey = "";
+let hookSocket = null;
+let hookSocketRetryTimer = null;
+let hookSocketWanted = false;
 
 function setTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
@@ -146,11 +152,13 @@ $("mode-inspect").addEventListener("click", () => {
   $("mode-inspect").classList.add("active"); $("mode-webhook").classList.remove("active");
   $("inspect-pane").classList.remove("hidden"); $("webhook-pane").classList.add("hidden");
   $("history-section").classList.remove("hidden");
+  stopHookLive();
 });
 $("mode-webhook").addEventListener("click", () => {
   $("mode-webhook").classList.add("active"); $("mode-inspect").classList.remove("active");
   $("webhook-pane").classList.remove("hidden"); $("inspect-pane").classList.add("hidden");
   $("history-section").classList.add("hidden");
+  if (inboxId) startHookLive();
 });
 
 function readInboxes() {
@@ -199,42 +207,142 @@ async function openInbox(raw) {
   }
   const meta = await r.json();
   inboxId = meta.id;
+  lastHookKey = "";
   $("inbox").classList.remove("hidden");
   $("inbox-url").textContent = `${location.origin}/hook/${meta.id}`;
   $("inbox-meta").textContent = `Created ${new Date(meta.createdAt).toLocaleString()}, expires ${new Date(meta.expiresAt).toLocaleString()}.`;
   saveInbox({ id: meta.id, createdAt: meta.createdAt, expiresAt: meta.expiresAt });
   loadInboxList();
   refreshHooks();
+  startHookLive();
 }
 $("open-inbox").addEventListener("click", () => openInbox($("open-inbox-id").value));
 
-async function refreshHooks() {
+function hookListKey(list) { return list.map((x) => x.id).join(","); }
+
+function setHookLive(text) {
+  const el = $("hook-live");
+  if (el) el.textContent = text;
+}
+
+function startHookPolling() {
+  stopHookPolling();
   if (!inboxId) return;
-  const r = await fetch(`/api/webhooks/${inboxId}/requests`);
-  const d = await r.json();
-  const list = d.requests || [];
-  $("hook-list").innerHTML = list.length ? `<div style="margin:10px 0"><button type="button" class="btn btn-secondary" id="hook-expand-all">Expand all</button> <button type="button" class="btn btn-secondary" id="hook-collapse-all">Collapse all</button></div>` + list.map((x) => {
-    let headers = [];
-    try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
-    const headerText = headers.map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers received.";
-    return `<details class="hook-item"><summary><strong>${esc(x.method)}</strong> ${esc(x.path || "")} , ${esc(x.source || "")} , ${new Date(x.received_at).toLocaleString()}</summary><p class="muted">Headers</p><pre class="tab-body">${esc(headerText)}</pre><p class="muted">Body</p><pre class="tab-body">${esc(x.body_text || "")}</pre></details>`;
-  }).join("") : "<p class='muted'>No requests yet. Send one to the endpoint above.</p>";
-  const expandAll = $("hook-expand-all");
-  if (expandAll) {
-    expandAll.addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = true; }));
-    $("hook-collapse-all").addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = false; }));
+  hookPollTimer = setInterval(() => {
+    if (document.hidden || hookPollBusy) return;
+    refreshHooks();
+  }, 3000);
+  updateHookLive();
+}
+
+function stopHookPolling() {
+  if (hookPollTimer) { clearInterval(hookPollTimer); hookPollTimer = null; }
+  updateHookLive();
+}
+
+// The live indicator shows the best channel that is up right now: the
+// WebSocket when it is connected, otherwise the 3 second poll.
+function updateHookLive() {
+  if (!inboxId) { setHookLive(""); return; }
+  if (hookSocket && hookSocket.readyState === WebSocket.OPEN) {
+    setHookLive("Live: connected, new requests appear instantly.");
+  } else if (hookPollTimer) {
+    setHookLive("Live: checking for new requests every 3 seconds.");
+  } else {
+    setHookLive("");
+  }
+}
+
+function connectHookSocket() {
+  if (!inboxId) return;
+  hookSocketWanted = true;
+  if (hookSocketRetryTimer) { clearTimeout(hookSocketRetryTimer); hookSocketRetryTimer = null; }
+  if (hookSocket) { try { hookSocket.close(); } catch (e) {} hookSocket = null; }
+  let ws;
+  try {
+    ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws/inbox/" + encodeURIComponent(inboxId));
+  } catch (e) {
+    scheduleHookSocketRetry();
+    return;
+  }
+  hookSocket = ws;
+  ws.addEventListener("open", () => { updateHookLive(); });
+  ws.addEventListener("message", () => { refreshHooks(); });
+  ws.addEventListener("close", () => {
+    if (hookSocket === ws) hookSocket = null;
+    updateHookLive();
+    if (hookSocketWanted && inboxId) scheduleHookSocketRetry();
+  });
+  ws.addEventListener("error", () => { try { ws.close(); } catch (e) {} });
+}
+
+function scheduleHookSocketRetry() {
+  if (hookSocketRetryTimer || !hookSocketWanted || !inboxId) return;
+  hookSocketRetryTimer = setTimeout(() => { hookSocketRetryTimer = null; connectHookSocket(); }, 3000);
+}
+
+function disconnectHookSocket() {
+  hookSocketWanted = false;
+  if (hookSocketRetryTimer) { clearTimeout(hookSocketRetryTimer); hookSocketRetryTimer = null; }
+  if (hookSocket) { try { hookSocket.close(); } catch (e) {} hookSocket = null; }
+}
+
+function startHookLive() {
+  startHookPolling();
+  connectHookSocket();
+}
+
+function stopHookLive() {
+  stopHookPolling();
+  disconnectHookSocket();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!inboxId || !hookPollTimer) return;
+  if (document.hidden) setHookLive("Paused while this tab is hidden.");
+  else { updateHookLive(); refreshHooks(); }
+});
+
+async function refreshHooks() {
+  if (!inboxId || hookPollBusy) return;
+  hookPollBusy = true;
+  try {
+    const r = await fetch(`/api/webhooks/${inboxId}/requests`);
+    const d = await r.json();
+    const list = d.requests || [];
+    // Skip re-rendering when nothing changed, so an open request stays open
+    // and the page does not flicker on every poll.
+    const key = hookListKey(list);
+    if (key === lastHookKey && $("hook-list").innerHTML) return;
+    lastHookKey = key;
+    const openIds = new Set(Array.from(document.querySelectorAll(".hook-item[data-id]")).filter((el) => el.open).map((el) => el.dataset.id));
+    $("hook-list").innerHTML = list.length ? `<div style="margin:10px 0"><button type="button" class="btn btn-secondary" id="hook-expand-all">Expand all</button> <button type="button" class="btn btn-secondary" id="hook-collapse-all">Collapse all</button></div>` + list.map((x) => {
+      let headers = [];
+      try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
+      const headerText = headers.map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers received.";
+      return `<details class="hook-item" data-id="${esc(x.id)}"${openIds.has(x.id) ? " open" : ""}><summary><strong>${esc(x.method)}</strong> ${esc(x.path || "")} , ${esc(x.source || "")} , ${new Date(x.received_at).toLocaleString()}</summary><p class="muted">Headers</p><pre class="tab-body">${esc(headerText)}</pre><p class="muted">Body</p><pre class="tab-body">${esc(x.body_text || "")}</pre></details>`;
+    }).join("") : "<p class='muted'>No requests yet. Send one to the endpoint above.</p>";
+    const expandAll = $("hook-expand-all");
+    if (expandAll) {
+      expandAll.addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = true; }));
+      $("hook-collapse-all").addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = false; }));
+    }
+  } finally {
+    hookPollBusy = false;
   }
 }
 $("create-inbox").addEventListener("click", async () => {
   const r = await fetch("/api/webhooks", { method: "POST" });
   const d = await r.json();
   inboxId = d.id;
+  lastHookKey = "";
   $("inbox").classList.remove("hidden");
   $("inbox-url").textContent = d.endpoint;
   $("inbox-meta").textContent = `Created ${new Date().toLocaleString()}, expires ${new Date(d.expiresAt).toLocaleString()}.`;
   saveInbox({ id: d.id, createdAt: Date.now(), expiresAt: d.expiresAt });
   loadInboxList();
   refreshHooks();
+  startHookLive();
 });
 $("copy-inbox").addEventListener("click", async () => { try { await navigator.clipboard.writeText($("inbox-url").textContent); } catch (e) {} });
 $("copy-inbox-link").addEventListener("click", async () => {

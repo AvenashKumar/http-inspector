@@ -2,6 +2,15 @@ export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
   BASE_URL: string;
+  WEBHOOK_QUEUE: Queue<WebhookQueueMessage>;
+  INBOX_DO: DurableObjectNamespace;
+}
+
+// Claim check: the queue carries only the ids, never the body. The full
+// webhook message stays in D1 and the consumer reads it from there.
+interface WebhookQueueMessage {
+  webhookId: string;
+  requestId: string;
 }
 
 const MAX_BODY = 200 * 1024;
@@ -48,6 +57,18 @@ export default {
 
     if (path === "/health") return json({ ok: true });
 
+    if (path.startsWith("/ws/inbox/")) {
+      const id = path.slice("/ws/inbox/".length).split("/")[0];
+      if (!id) return json({ error: "Inbox id is required" }, 400);
+      if (request.headers.get("Upgrade") !== "websocket") {
+        return json({ error: "Expected a WebSocket upgrade." }, 426);
+      }
+      const hook = await env.DB.prepare("SELECT id FROM webhooks WHERE id = ?").bind(id).first();
+      if (!hook) return json({ error: "Webhook inbox not found" }, 404);
+      const stub = env.INBOX_DO.get(env.INBOX_DO.idFromName(id));
+      return stub.fetch(new Request("http://do/ws", request));
+    }
+
     if (path.startsWith("/demo/")) return handleDemo(request, url);
 
     if (path.startsWith("/hook/")) {
@@ -60,7 +81,79 @@ export default {
     if (path === "/" || path === "/index.html") return env.ASSETS.fetch(request);
     return env.ASSETS.fetch(request);
   },
+
+  async queue(batch: MessageBatch<WebhookQueueMessage>, env: Env): Promise<void> {
+    await handleQueue(batch, env);
+  },
 };
+
+// One room per inbox. It holds the browsers watching that inbox and pushes
+// a note to them whenever a new webhook arrives. It stores nothing itself;
+// the messages live in D1.
+export class InboxRoom {
+  private state: DurableObjectState;
+
+  constructor(state: DurableObjectState, _env: Env) {
+    this.state = state;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/ws") {
+      if (request.headers.get("Upgrade") !== "websocket") {
+        return new Response("Expected a WebSocket upgrade.", { status: 426 });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === "/push" && request.method === "POST") {
+      const body = await request.text();
+      let sent = 0;
+      for (const ws of this.state.getWebSockets()) {
+        try {
+          ws.send(body);
+          sent++;
+        } catch {
+          // The socket is gone; skip it.
+        }
+      }
+      return json({ ok: true, sent });
+    }
+    return new Response("Not found", { status: 404 });
+  }
+
+  async webSocketMessage(_ws: WebSocket, _message: string | ArrayBuffer): Promise<void> {}
+  async webSocketClose(_ws: WebSocket, _code: number, _reason: string, _wasClean: boolean): Promise<void> {}
+  async webSocketError(_ws: WebSocket, _error: unknown): Promise<void> {}
+};
+
+async function handleQueue(batch: MessageBatch<WebhookQueueMessage>, env: Env): Promise<void> {
+  for (const msg of batch.messages) {
+    try {
+      const { webhookId, requestId } = msg.body;
+      const row = await env.DB.prepare("SELECT * FROM webhook_requests WHERE id = ?").bind(requestId).first();
+      if (!row) {
+        msg.ack();
+        continue;
+      }
+      const stub = env.INBOX_DO.get(env.INBOX_DO.idFromName(webhookId));
+      const res = await stub.fetch(
+        new Request("http://do/push", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ type: "webhook", webhookId, requestId }),
+        }),
+      );
+      if (!res.ok) throw new Error(`inbox push failed with status ${res.status}`);
+      msg.ack();
+    } catch (e) {
+      console.error("webhook queue message failed, retrying", e);
+      msg.retry();
+    }
+  }
+}
 
 async function handleDemo(request: Request, url: URL): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
@@ -237,9 +330,15 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const hook = await env.DB.prepare("SELECT * FROM webhooks WHERE id = ?").bind(webhookId).first();
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const sample = JSON.stringify({ event: "test", message: "Hello from HTTP Inspector", at: new Date().toISOString() }, null, 2);
+    const requestId = crypto.randomUUID();
     await env.DB.prepare(
       "INSERT INTO webhook_requests (id, webhook_id, method, path, query, headers_json, body_text, received_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ).bind(crypto.randomUUID(), webhookId, "POST", `/hook/${webhookId}`, "", JSON.stringify([{ name: "content-type", value: "application/json" }]), sample, Date.now(), "simulate").run();
+    ).bind(requestId, webhookId, "POST", `/hook/${webhookId}`, "", JSON.stringify([{ name: "content-type", value: "application/json" }]), sample, Date.now(), "simulate").run();
+    try {
+      await env.WEBHOOK_QUEUE.send({ webhookId, requestId });
+    } catch (e) {
+      console.error("webhook queue send failed", e);
+    }
     return json({ ok: true, message: "Simulated webhook request recorded." });
   }
 
@@ -251,8 +350,16 @@ async function handleHook(request: Request, env: Env, id: string): Promise<Respo
   if (!hook) return json({ error: "Webhook inbox not found" }, 404);
   const url = new URL(request.url);
   const text = await request.text().catch(() => "");
+  const requestId = crypto.randomUUID();
   await env.DB.prepare(
     "INSERT INTO webhook_requests (id, webhook_id, method, path, query, headers_json, body_text, received_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(crypto.randomUUID(), id, request.method, url.pathname, url.search, JSON.stringify(headersToArray(request.headers)), text.slice(0, MAX_BODY), Date.now(), "live").run();
+  ).bind(requestId, id, request.method, url.pathname, url.search, JSON.stringify(headersToArray(request.headers)), text.slice(0, MAX_BODY), Date.now(), "live").run();
+  // Claim check: the full message is already safe in D1, so the queue only
+  // carries the ids. If the queue send fails, the webhook is still stored.
+  try {
+    await env.WEBHOOK_QUEUE.send({ webhookId: id, requestId });
+  } catch (e) {
+    console.error("webhook queue send failed", e);
+  }
   return json({ ok: true, received: true, webhookId: id });
 }
