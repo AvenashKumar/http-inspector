@@ -329,9 +329,69 @@ test.describe("HTTP Inspector", () => {
     await page.locator("#simulate-hook").click();
     const item = page.locator(".hook-item").first();
     await expect(item).toBeVisible();
+    // A simulated request is a test, not a live one, and the newest request
+    // auto-expands, so it is already open without a click.
+    await expect(item).toContainText("Test (from this page)");
+    await expect(item).toHaveJSProperty("open", true);
     await item.locator("summary").click();
+    await expect(item).toHaveJSProperty("open", false);
+    await item.locator("summary").click();
+    await expect(item).toHaveJSProperty("open", true);
     await expect(item).toContainText("Headers");
     await expect(item).toContainText("content-type");
+  });
+
+  test("webhook inbox shows new requests live without clicking Refresh", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#mode-webhook").click();
+    await page.locator("#create-inbox").click();
+    await expect(page.locator("#inbox-url")).toContainText("/hook/");
+    await expect(page.locator("#hook-live")).toContainText("Live");
+    await page.locator("#simulate-hook").click();
+    await expect(page.locator(".hook-item")).toHaveCount(1);
+    const first = page.locator(".hook-item").first();
+    // The newest request auto-expands, so only click it open if needed.
+    if (!(await first.evaluate((el: HTMLDetailsElement) => el.open))) {
+      await first.locator("summary").click();
+    }
+    await expect(first).toHaveJSProperty("open", true);
+    const endpoint = (await page.locator("#inbox-url").textContent()) || "";
+    const posted = await page.request.post(endpoint, { data: { event: "poll-test" } });
+    expect(posted.ok()).toBeTruthy();
+    // No Refresh click here: the 3 second poll must pick the new request up.
+    await expect(page.locator(".hook-item")).toHaveCount(2, { timeout: 10000 });
+    // The real request is labelled, the newest one carries a New badge and
+    // auto-expands, and the item opened before the poll stays open.
+    await expect(page.locator(".hook-item").first()).toContainText("Real request");
+    await expect(page.locator(".hook-item").first()).toContainText("New");
+    await expect(page.locator(".hook-item").first()).toHaveJSProperty("open", true);
+    await expect(page.locator(".hook-item").nth(1)).toHaveJSProperty("open", true);
+    await expect(page.locator("#hook-status")).toContainText("Listening, 2 requests");
+  });
+
+  test("webhook create shows the endpoint, try-it snippets, and status line", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#mode-webhook").click();
+    await page.locator("#create-inbox").click();
+    await expect(page.locator("#inbox-url")).toContainText("/hook/");
+    await expect(page.locator("#endpoint-row")).toHaveClass(/endpoint-highlight/);
+    await expect(page.locator("#copy-inbox")).toBeVisible();
+    await expect(page.locator("#copy-inbox")).toHaveText("Copy endpoint");
+    await expect(page.locator("#try-it")).toBeVisible();
+    const endpoint = (await page.locator("#inbox-url").textContent()) || "";
+    await expect(page.locator("#try-snippet")).toContainText(endpoint.trim());
+    await expect(page.locator("#try-snippet")).toContainText("curl -X POST");
+    await page.locator(".try-tab[data-snippet='node']").click();
+    await expect(page.locator("#try-snippet")).toContainText("fetch(");
+    await page.locator(".try-tab[data-snippet='python']").click();
+    await expect(page.locator("#try-snippet")).toContainText("requests.post(");
+    await expect(page.locator("#try-it")).toContainText("GitHub: Settings > Webhooks > Payload URL");
+    await expect(page.locator("#hook-status")).toContainText("Listening, 0 requests, expires in");
+    // My inboxes and Open by ID live in the collapsed Recent inboxes
+    // section at the bottom, not above the current inbox.
+    await expect(page.locator("#open-inbox-id")).toBeHidden();
+    await page.locator("#recent-inboxes summary").click();
+    await expect(page.locator("#open-inbox-id")).toBeVisible();
   });
 
   test("webhook inbox is reopenable after reload and via ?inbox=", async ({ page }) => {
@@ -346,6 +406,7 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator(".hook-item").first()).toBeVisible();
     await page.reload();
     await page.locator("#mode-webhook").click();
+    await page.locator("#recent-inboxes summary").click();
     await expect(page.locator("#inbox-list")).toContainText(id);
     await page.goto(`/?inbox=${id}`);
     await expect(page.locator("#webhook-pane")).toBeVisible();
@@ -377,6 +438,7 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator(".hook-item").first()).toBeVisible();
     await page.reload();
     await page.locator("#mode-webhook").click();
+    await page.locator("#recent-inboxes summary").click();
     await page.locator("#open-inbox-id").fill(id);
     await page.locator("#open-inbox").click();
     await expect(page.locator("#inbox-url")).toContainText(`/hook/${id}`);

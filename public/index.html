@@ -110,27 +110,55 @@
     <div id="webhook-pane" class="hidden">
       <p>Test webhooks without a public server. Create an inbox, point a service at the endpoint, and watch requests arrive.</p>
       <button class="btn btn-primary" type="button" id="create-inbox">Create webhook inbox</button>
-      <div id="my-inboxes">
-        <h3>My inboxes</h3>
-        <p class="muted">Inboxes you created in this browser, saved here so you can reopen them after closing the browser. The messages themselves live on the server for 24 hours.</p>
-        <div id="inbox-list"></div>
-        <p>Open an inbox by ID or endpoint:</p>
-        <div class="request-bar">
-          <input id="open-inbox-id" type="text" placeholder="8eb6c1b8 or https://http.avenash-kumar.com/hook/8eb6c1b8">
-          <button class="btn btn-secondary" type="button" id="open-inbox">Open inbox</button>
-        </div>
-        <p id="open-inbox-error" class="error hidden"></p>
-      </div>
       <div id="inbox" class="hidden">
-        <p>Your endpoint, valid for 24 hours:</p>
-        <code id="inbox-url"></code>
-        <p id="inbox-meta" class="muted"></p>
-        <button class="btn btn-secondary" type="button" id="copy-inbox">Copy endpoint</button>
-        <button class="btn btn-secondary" type="button" id="copy-inbox-link">Copy reopen link</button>
-        <button class="btn btn-secondary" type="button" id="simulate-hook">Simulate a request</button>
-        <button class="btn btn-secondary" type="button" id="refresh-hook">Refresh</button>
+        <div class="endpoint-row" id="endpoint-row">
+          <div class="endpoint-main">
+            <p>Your endpoint, valid for 24 hours:</p>
+            <code id="inbox-url"></code>
+            <p id="inbox-meta" class="muted"></p>
+          </div>
+          <button class="btn btn-primary btn-copy-large" type="button" id="copy-inbox">Copy endpoint</button>
+          <span id="copy-inbox-msg" class="copy-msg"></span>
+        </div>
+        <p id="hook-status" class="muted" aria-live="polite"></p>
+        <span id="hook-live" class="muted"></span>
+        <p id="hook-announce" class="sr-only" aria-live="polite"></p>
+        <div id="try-it">
+          <h3>Try it now</h3>
+          <p class="muted">Send a test request to this endpoint. Paste the address into your service, or run one of these snippets.</p>
+          <div class="try-tabs" role="group" aria-label="Snippet language">
+            <button type="button" class="try-tab active" data-snippet="curl">cURL</button>
+            <button type="button" class="try-tab" data-snippet="node">Node</button>
+            <button type="button" class="try-tab" data-snippet="python">Python</button>
+          </div>
+          <pre class="tab-body" id="try-snippet"></pre>
+          <div class="try-actions">
+            <button class="btn btn-secondary" type="button" id="copy-snippet">Copy snippet</button>
+            <button class="btn btn-secondary" type="button" id="simulate-hook">Simulate a request</button>
+            <span id="copy-snippet-msg" class="copy-msg"></span>
+          </div>
+          <p class="muted">Where to paste it: GitHub: Settings &gt; Webhooks &gt; Payload URL. Stripe: Developers &gt; Webhooks &gt; Add endpoint. Slack: your app settings, Event Subscriptions &gt; Request URL.</p>
+        </div>
+        <div class="hook-toolbar">
+          <button class="btn btn-secondary" type="button" id="copy-inbox-link">Copy reopen link</button>
+          <button class="btn btn-secondary" type="button" id="refresh-hook">Refresh</button>
+        </div>
         <div id="hook-list"></div>
       </div>
+      <details id="recent-inboxes">
+        <summary>Recent inboxes</summary>
+        <div id="my-inboxes">
+          <h3>My inboxes</h3>
+          <p class="muted">Inboxes you created in this browser, saved here so you can reopen them after closing the browser. The messages themselves live on the server for 24 hours.</p>
+          <div id="inbox-list"></div>
+          <p>Open an inbox by ID or endpoint:</p>
+          <div class="request-bar">
+            <input id="open-inbox-id" type="text" placeholder="8eb6c1b8 or https://http.avenash-kumar.com/hook/8eb6c1b8">
+            <button class="btn btn-secondary" type="button" id="open-inbox">Open inbox</button>
+          </div>
+          <p id="open-inbox-error" class="error hidden"></p>
+        </div>
+      </details>
     </div>
   </section>
 

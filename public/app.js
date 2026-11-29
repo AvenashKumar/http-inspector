@@ -8,6 +8,11 @@ let lastHookKey = "";
 let hookSocket = null;
 let hookSocketRetryTimer = null;
 let hookSocketWanted = false;
+let inboxExpiresAt = 0;
+let hookRequestCount = 0;
+let hookSeenIds = new Set();
+let hookListRendered = false;
+let trySnippetLang = "curl";
 
 function setTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
@@ -236,10 +241,14 @@ async function openInbox(raw) {
   }
   const meta = await r.json();
   inboxId = meta.id;
+  inboxExpiresAt = meta.expiresAt;
+  hookSeenIds = new Set();
+  hookListRendered = false;
   lastHookKey = "";
   $("inbox").classList.remove("hidden");
   $("inbox-url").textContent = `${location.origin}/hook/${meta.id}`;
   $("inbox-meta").textContent = `Created ${new Date(meta.createdAt).toLocaleString()}, expires ${new Date(meta.expiresAt).toLocaleString()}.`;
+  renderTryIt();
   saveInbox({ id: meta.id, createdAt: meta.createdAt, expiresAt: meta.expiresAt });
   loadInboxList();
   refreshHooks();
@@ -252,6 +261,55 @@ function hookListKey(list) { return list.map((x) => x.id).join(","); }
 function setHookLive(text) {
   const el = $("hook-live");
   if (el) el.textContent = text;
+}
+
+// Relative time, for example "in 23h 58m" or "2h ago". Used by the status
+// line and, later, by the inbox list, so expiry is never a bare date.
+function fmtRelative(ms) {
+  if (!ms) return "";
+  const diff = ms - Date.now();
+  const abs = Math.abs(diff);
+  const mins = Math.floor(abs / 60000);
+  const hours = Math.floor(mins / 60);
+  let text;
+  if (hours >= 24) text = Math.floor(hours / 24) + "d " + (hours % 24) + "h";
+  else if (hours > 0) text = hours + "h " + (mins % 60) + "m";
+  else if (mins > 0) text = mins + "m";
+  else text = "less than a minute";
+  return diff >= 0 ? "in " + text : text + " ago";
+}
+
+function bodyBytes(s) {
+  const text = s || "";
+  try { return new TextEncoder().encode(text).length; } catch (e) { return text.length; }
+}
+
+function headerValue(headers, name) {
+  const found = (headers || []).find((h) => h.name && h.name.toLowerCase() === name);
+  return found ? found.value : "";
+}
+
+// "Listening, 3 requests, expires in 23h 41m." The page polls every 3
+// seconds, and this line is what makes that visible.
+function updateHookStatus() {
+  const el = $("hook-status");
+  if (!el) return;
+  if (!inboxId) { el.textContent = ""; return; }
+  const count = hookRequestCount;
+  el.textContent = `Listening, ${count} request${count === 1 ? "" : "s"}, expires ${fmtRelative(inboxExpiresAt)}.`;
+}
+
+function trySnippetText(lang, endpoint) {
+  const url = endpoint || "";
+  if (lang === "node") return `fetch("${url}", {\n  method: "POST",\n  headers: { "content-type": "application/json" },\n  body: JSON.stringify({ event: "test", message: "Hello from HTTP Inspector" }),\n});`;
+  if (lang === "python") return `import requests\n\nrequests.post("${url}", json={"event": "test", "message": "Hello from HTTP Inspector"})`;
+  return `curl -X POST ${url} \\\n  -H 'content-type: application/json' \\\n  -d '{"event": "test", "message": "Hello from HTTP Inspector"}'`;
+}
+
+function renderTryIt() {
+  const el = $("try-snippet");
+  if (!el) return;
+  el.textContent = trySnippetText(trySnippetLang, $("inbox-url").textContent || "");
 }
 
 function startHookPolling() {
@@ -339,18 +397,44 @@ async function refreshHooks() {
     const r = await fetch(`/api/webhooks/${inboxId}/requests`);
     const d = await r.json();
     const list = d.requests || [];
+    hookRequestCount = list.length;
+    updateHookStatus();
     // Skip re-rendering when nothing changed, so an open request stays open
     // and the page does not flicker on every poll.
     const key = hookListKey(list);
     if (key === lastHookKey && $("hook-list").innerHTML) return;
     lastHookKey = key;
+    // Requests that arrived since the last render. On the first render of
+    // an inbox they are all new, so nothing is announced yet.
+    const fresh = list.filter((x) => !hookSeenIds.has(x.id));
+    if (hookListRendered && fresh.length) {
+      const newest = fresh[0];
+      const label = newest.source === "simulate" ? "Test (from this page)" : "Real request";
+      const announce = $("hook-announce");
+      if (announce) announce.textContent = `New request received: ${newest.method}, ${label}.`;
+    }
     const openIds = new Set(Array.from(document.querySelectorAll(".hook-item[data-id]")).filter((el) => el.open).map((el) => el.dataset.id));
-    $("hook-list").innerHTML = list.length ? `<div style="margin:10px 0"><button type="button" class="btn btn-secondary" id="hook-expand-all">Expand all</button> <button type="button" class="btn btn-secondary" id="hook-collapse-all">Collapse all</button></div>` + list.map((x) => {
+    $("hook-list").innerHTML = list.length ? `<div style="margin:10px 0"><button type="button" class="btn btn-secondary" id="hook-expand-all">Expand all</button> <button type="button" class="btn btn-secondary" id="hook-collapse-all">Collapse all</button></div>` + list.map((x, i) => {
       let headers = [];
       try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
       const headerText = headers.map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers received.";
-      return `<details class="hook-item" data-id="${esc(x.id)}"${openIds.has(x.id) ? " open" : ""}><summary><strong>${esc(x.method)}</strong> ${esc(x.path || "")} , ${esc(x.source || "")} , ${new Date(x.received_at).toLocaleString()}</summary><p class="muted">Headers</p><pre class="tab-body">${esc(headerText)}</pre><p class="muted">Body</p><pre class="tab-body">${esc(x.body_text || "")}</pre></details>`;
+      // The path is the same on every row, so the summary shows what
+      // differs instead: method, kind, time, content type, and size.
+      const label = x.source === "simulate" ? "Test (from this page)" : "Real request";
+      // The newest request auto-expands the first time it is seen, whether
+      // that is on opening the inbox or when it arrives while watching.
+      // The New badge is only for requests that arrived while watching,
+      // so reopening an inbox does not mark every old request as new.
+      const unseen = !hookSeenIds.has(x.id);
+      const isNew = !hookListRendered ? false : unseen;
+      const isNewest = i === 0;
+      const open = openIds.has(x.id) || (isNewest && unseen);
+      const methodClass = "method-" + String(x.method || "").toLowerCase();
+      const contentType = headerValue(headers, "content-type") || "no content type";
+      return `<details class="hook-item" data-id="${esc(x.id)}"${open ? " open" : ""}><summary><span class="method-badge ${esc(methodClass)}">${esc(x.method)}</span> <span class="hook-label">${esc(label)}</span>${isNew ? ` <span class="new-badge">New</span>` : ""} <span class="hook-meta">${new Date(x.received_at).toLocaleString()} · ${esc(contentType)} · ${fmtBytes(bodyBytes(x.body_text || ""))}</span></summary><p class="muted">Headers</p><pre class="tab-body">${esc(headerText)}</pre><p class="muted">Body</p><pre class="tab-body">${esc(x.body_text || "")}</pre></details>`;
     }).join("") : "<p class='muted'>No requests yet. Send one to the endpoint above.</p>";
+    for (const x of list) hookSeenIds.add(x.id);
+    hookListRendered = true;
     const expandAll = $("hook-expand-all");
     if (expandAll) {
       expandAll.addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = true; }));
@@ -364,16 +448,49 @@ $("create-inbox").addEventListener("click", async () => {
   const r = await fetch("/api/webhooks", { method: "POST" });
   const d = await r.json();
   inboxId = d.id;
+  inboxExpiresAt = d.expiresAt;
+  hookSeenIds = new Set();
+  hookListRendered = false;
   lastHookKey = "";
   $("inbox").classList.remove("hidden");
   $("inbox-url").textContent = d.endpoint;
   $("inbox-meta").textContent = `Created ${new Date().toLocaleString()}, expires ${new Date(d.expiresAt).toLocaleString()}.`;
+  renderTryIt();
   saveInbox({ id: d.id, createdAt: Date.now(), expiresAt: d.expiresAt });
   loadInboxList();
   refreshHooks();
   startHookLive();
+  // The endpoint used to appear below the fold, under My inboxes, so people
+  // thought nothing happened. Bring it into view and highlight it.
+  const row = $("endpoint-row");
+  if (row) {
+    if (row.scrollIntoView) row.scrollIntoView({ behavior: "smooth", block: "center" });
+    row.classList.add("endpoint-highlight");
+    setTimeout(() => row.classList.remove("endpoint-highlight"), 3000);
+  }
 });
-$("copy-inbox").addEventListener("click", async () => { try { await navigator.clipboard.writeText($("inbox-url").textContent); } catch (e) {} });
+$("copy-inbox").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("inbox-url").textContent);
+    $("copy-inbox-msg").textContent = "Copied.";
+  } catch (e) {
+    $("copy-inbox-msg").textContent = "Copy failed, select the endpoint text.";
+  }
+});
+document.querySelectorAll(".try-tab").forEach((t) => t.addEventListener("click", () => {
+  document.querySelectorAll(".try-tab").forEach((x) => x.classList.remove("active"));
+  t.classList.add("active");
+  trySnippetLang = t.dataset.snippet;
+  renderTryIt();
+}));
+$("copy-snippet").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("try-snippet").textContent);
+    $("copy-snippet-msg").textContent = "Copied.";
+  } catch (e) {
+    $("copy-snippet-msg").textContent = "Copy failed, select the snippet text.";
+  }
+});
 $("copy-inbox-link").addEventListener("click", async () => {
   if (!inboxId) return;
   try { await navigator.clipboard.writeText(`${location.origin}/?inbox=${inboxId}`); } catch (e) {}
