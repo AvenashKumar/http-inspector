@@ -116,6 +116,7 @@
             <p>Your endpoint, valid for 24 hours:</p>
             <code id="inbox-url"></code>
             <p id="inbox-meta" class="muted"></p>
+            <p class="muted">Anyone with this URL can read requests, do not send production secrets.</p>
           </div>
           <button class="btn btn-primary btn-copy-large" type="button" id="copy-inbox">Copy endpoint</button>
           <span id="copy-inbox-msg" class="copy-msg"></span>
@@ -143,6 +144,15 @@
           <button class="btn btn-secondary" type="button" id="copy-inbox-link">Copy reopen link</button>
           <button class="btn btn-secondary" type="button" id="refresh-hook">Refresh</button>
         </div>
+        <div class="hook-list-toolbar">
+          <span id="hook-count" class="hook-summary"></span>
+          <label for="hook-method-filter">Method:</label>
+          <select id="hook-method-filter">
+            <option value="all">All methods</option>
+            <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option><option>HEAD</option><option>OPTIONS</option>
+          </select>
+          <button class="btn btn-secondary" type="button" id="hook-clear-all">Clear all</button>
+        </div>
         <div id="hook-list"></div>
       </div>
       <details id="recent-inboxes">
@@ -151,7 +161,7 @@
           <h3>My inboxes</h3>
           <p class="muted">Inboxes you created in this browser, saved here so you can reopen them after closing the browser. The messages themselves live on the server for 24 hours.</p>
           <div id="inbox-list"></div>
-          <p>Open an inbox by ID or endpoint:</p>
+          <label for="open-inbox-id">Open an inbox by ID or endpoint:</label>
           <div class="request-bar">
             <input id="open-inbox-id" type="text" placeholder="8eb6c1b8 or https://http.avenash-kumar.com/hook/8eb6c1b8">
             <button class="btn btn-secondary" type="button" id="open-inbox">Open inbox</button>

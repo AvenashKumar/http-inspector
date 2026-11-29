@@ -212,6 +212,47 @@ test.describe("HTTP Inspector", () => {
     await ctx.dispose();
   });
 
+  test("@api-new webhook request stores its query string", async () => {
+    const ctx = await api();
+    const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
+    const inbox = await created.json();
+    const posted = await ctx.post(`${baseURL}/hook/${inbox.id}?source=ux-review&x=1`, {
+      data: { event: "ping" },
+      headers: { "content-type": "application/json" },
+    });
+    expect(posted.status()).toBe(200);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const requests = (await after.json()).requests;
+    expect(requests.length).toBe(1);
+    // The query string was stored all along, the row just never showed it.
+    expect(requests[0].query).toBe("?source=ux-review&x=1");
+    await ctx.dispose();
+  });
+
+  test("@api-new webhook requests can be deleted one by one and cleared", async () => {
+    const ctx = await api();
+    const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
+    const inbox = await created.json();
+    await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {} });
+    await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {} });
+    let list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`)).json()).requests;
+    expect(list.length).toBe(2);
+    const one = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests/${list[0].id}`);
+    expect(one.status()).toBe(200);
+    list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`)).json()).requests;
+    expect(list.length).toBe(1);
+    const missing = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests/00000000-0000-0000-0000-000000000000`);
+    expect(missing.status()).toBe(404);
+    const cleared = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    expect(cleared.status()).toBe(200);
+    expect((await cleared.json()).deleted).toBe(1);
+    list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`)).json()).requests;
+    expect(list).toEqual([]);
+    const unknownInbox = await ctx.delete(`${baseURL}/api/webhooks/00000000/requests`);
+    expect(unknownInbox.status()).toBe(404);
+    await ctx.dispose();
+  });
+
   test("homepage loads with request bar, theme toggle, and favicon", async ({ page }) => {
     await page.goto("/");
     await expect(page.locator("#url")).toBeVisible();
@@ -367,6 +408,85 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator(".hook-item").first()).toHaveJSProperty("open", true);
     await expect(page.locator(".hook-item").nth(1)).toHaveJSProperty("open", true);
     await expect(page.locator("#hook-status")).toContainText("Listening, 2 requests");
+  });
+
+  test("webhook request shows query table, pretty body, split headers, and redacted cookie", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#mode-webhook").click();
+    await page.locator("#create-inbox").click();
+    await expect(page.locator("#inbox-url")).toContainText("/hook/");
+    await expect(page.locator("#inbox")).toContainText("Anyone with this URL can read requests, do not send production secrets.");
+    const endpoint = (await page.locator("#inbox-url").textContent()) || "";
+    const posted = await page.request.post(endpoint.trim() + "?source=ux-review&x=1", {
+      data: '{"event":"ping","n":1}',
+      headers: { "content-type": "application/json", cookie: "cf_clearance=secret-value", "x-forwarded-for": "203.0.113.7", "x-custom-sender": "yes" },
+    });
+    expect(posted.ok()).toBeTruthy();
+    const item = page.locator(".hook-item").first();
+    await expect(item).toBeVisible({ timeout: 10000 });
+    await expect(item).toContainText("Real request");
+    // The query string is its own table now, not dropped.
+    await expect(item.locator(".hook-query")).toContainText("source");
+    await expect(item.locator(".hook-query")).toContainText("ux-review");
+    // Sender IP, content type, and size in the summary line.
+    await expect(item).toContainText("From 203.0.113.7");
+    // Sender headers shown, infrastructure headers collapsed.
+    await expect(item).toContainText("x-custom-sender: yes");
+    const infra = item.locator("details", { hasText: "Infrastructure headers" });
+    await expect(infra).toHaveJSProperty("open", false);
+    await expect(infra).toContainText("x-forwarded-for");
+    // The cookie value is redacted in the display.
+    await expect(item).not.toContainText("secret-value");
+    await expect(item).toContainText("cookie: [redacted]");
+    // Pretty body is indented JSON, Raw is the exact compact body.
+    await expect(item.locator(".body-pretty")).toContainText('"event": "ping"');
+    await item.locator("[data-body-tab='raw']").click();
+    await expect(item.locator(".body-raw")).toHaveText('{"event":"ping","n":1}');
+    await expect(item.locator(".body-raw")).toBeVisible();
+    await expect(item.locator(".body-pretty")).toBeHidden();
+  });
+
+  test("webhook requests can be filtered, deleted, and cleared", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#mode-webhook").click();
+    await page.locator("#create-inbox").click();
+    await expect(page.locator("#inbox-url")).toContainText("/hook/");
+    await page.locator("#simulate-hook").click();
+    await expect(page.locator(".hook-item")).toHaveCount(1);
+    await expect(page.locator("#hook-count")).toHaveText("1 request");
+    const endpoint = (await page.locator("#inbox-url").textContent()) || "";
+    const got = await page.request.get(endpoint.trim());
+    expect(got.ok()).toBeTruthy();
+    await expect(page.locator(".hook-item")).toHaveCount(2, { timeout: 10000 });
+    await expect(page.locator("#hook-count")).toHaveText("2 requests");
+    await page.locator("#hook-method-filter").selectOption("GET");
+    await expect(page.locator(".hook-item")).toHaveCount(1);
+    await expect(page.locator("#hook-count")).toHaveText("1 of 2 requests");
+    await page.locator("#hook-method-filter").selectOption("all");
+    await expect(page.locator(".hook-item")).toHaveCount(2);
+    await page.locator(".hook-item").first().locator("[data-action='delete-request']").click();
+    await expect(page.locator(".hook-item")).toHaveCount(1, { timeout: 10000 });
+    page.on("dialog", (d) => d.accept());
+    await page.locator("#hook-clear-all").click();
+    await expect(page.locator(".hook-item")).toHaveCount(0, { timeout: 10000 });
+    await expect(page.locator("#hook-count")).toHaveText("0 requests");
+  });
+
+  test("webhook endpoint wraps at 390px and expiry reads as relative time", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.locator("#mode-webhook").click();
+    await page.locator("#create-inbox").click();
+    await expect(page.locator("#inbox-url")).toContainText("/hook/");
+    const box = await page.locator("#inbox-url").boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.width).toBeLessThanOrEqual(390);
+    await expect(page.locator("#inbox-meta")).toContainText(/expires in \d+[hdm]/);
+    await page.locator("#recent-inboxes summary").click();
+    await expect(page.locator("label[for='open-inbox-id']")).toBeVisible();
+    const id = ((await page.locator("#inbox-url").textContent()) || "").split("/hook/")[1].trim();
+    await expect(page.locator("#inbox-list")).toContainText("Expires in");
+    await expect(page.locator(`[aria-label='Open inbox ${id}']`)).toBeVisible();
   });
 
   test("webhook create shows the endpoint, try-it snippets, and status line", async ({ page }) => {

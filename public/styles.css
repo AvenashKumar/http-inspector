@@ -63,7 +63,18 @@ body{margin:0;font-family:Manrope,system-ui,sans-serif;background:var(--bg);colo
 .history-row button{border:1px solid var(--border);background:var(--bg);color:var(--text);border-radius:999px;padding:6px 12px;cursor:pointer}
 .endpoint-row{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
 .endpoint-main{flex:1;min-width:0}
-.endpoint-main code{display:block}
+.endpoint-main code{display:block;overflow-wrap:anywhere}
+.hook-query{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0}
+.hook-query th,.hook-query td{border:1px solid var(--border);padding:6px 10px;text-align:left;word-break:break-word}
+.hook-query th{color:var(--ink);background:var(--bg)}
+.body-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.body-tab{border:1px solid var(--border);background:var(--bg);color:var(--text);border-radius:999px;padding:6px 12px;font:700 12px Manrope,sans-serif;cursor:pointer}
+.body-tab.active{background:var(--ink);color:var(--card)}
+.hook-actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.hook-actions button{border:1px solid var(--border);background:var(--bg);color:var(--text);border-radius:999px;padding:6px 12px;font:600 13px Manrope,sans-serif;cursor:pointer}
+.hook-list-toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:16px 0 4px}
+.hook-list-toolbar select{border:1px solid var(--border);border-radius:8px;padding:6px;background:var(--card);color:var(--ink)}
+.hook-summary{margin:12px 0 4px;color:var(--ink);font-weight:700}
 .btn-copy-large{padding:14px 26px;font-size:16px;white-space:nowrap}
 .endpoint-highlight{outline:3px solid var(--accent);outline-offset:6px;border-radius:12px}
 #hook-status{margin:14px 0 4px;font-weight:700;color:var(--ink)}

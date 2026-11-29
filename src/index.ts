@@ -519,6 +519,24 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     return json({ requests: rows.results || [] });
   }
 
+  // Delete every request in an inbox, for the Clear all button. The inbox
+  // itself stays, so the endpoint keeps working.
+  if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "requests" && request.method === "DELETE") {
+    const hook = await env.DB.prepare("SELECT id FROM webhooks WHERE id = ?").bind(parts[2]).first();
+    if (!hook) return json({ error: "Webhook inbox not found" }, 404);
+    const result = await env.DB.prepare("DELETE FROM webhook_requests WHERE webhook_id = ?").bind(parts[2]).run();
+    return json({ ok: true, deleted: result.meta.changes });
+  }
+
+  // Delete one request. The id must belong to this inbox, so a request id
+  // from another inbox cannot delete anything here.
+  if (parts[1] === "webhooks" && parts.length === 5 && parts[3] === "requests" && request.method === "DELETE") {
+    const row = await env.DB.prepare("SELECT id FROM webhook_requests WHERE id = ? AND webhook_id = ?").bind(parts[4], parts[2]).first();
+    if (!row) return json({ error: "Webhook request not found" }, 404);
+    await env.DB.prepare("DELETE FROM webhook_requests WHERE id = ?").bind(parts[4]).run();
+    return json({ ok: true });
+  }
+
   if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "simulate" && request.method === "POST") {
     const webhookId = parts[2];
     const hook = await env.DB.prepare("SELECT * FROM webhooks WHERE id = ?").bind(webhookId).first();
