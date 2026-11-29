@@ -74,6 +74,34 @@ function loadHistory() {
 }
 $("clear-history").addEventListener("click", () => { try { localStorage.removeItem(HISTORY_KEY); } catch (e) {} loadHistory(); });
 
+async function loadSubdomains(url) {
+  const el = $("tab-subdomains");
+  let host = "";
+  try { host = new URL(url).hostname; } catch (e) { el.textContent = "Could not determine the domain for this URL."; return; }
+  el.innerHTML = `<p class="muted">Looking up subdomains of ${esc(host)}...</p>`;
+  try {
+    const r = await fetch(`/api/subdomains?host=${encodeURIComponent(host)}`);
+    const d = await r.json();
+    if (!r.ok) { el.innerHTML = `<p>${esc(d.error || "Subdomain lookup failed.")}</p>`; return; }
+    if (d.error) { el.innerHTML = `<p>${esc(d.error)}</p><p class="muted">${esc(d.note || "")}</p>`; return; }
+    const list = d.subdomains || [];
+    const count = d.truncated ? `Showing ${list.length} of ${d.totalFound} direct subdomains` : `${d.totalFound} direct subdomain${d.totalFound === 1 ? "" : "s"}`;
+    if (!list.length) {
+      el.innerHTML = `<p>No subdomains with TLS certificates found for ${esc(host)}.</p><p class="muted">${esc(d.note || "")}</p>`;
+      return;
+    }
+    el.innerHTML = `<p><strong>${esc(count)}</strong> of ${esc(host)}. Click one to inspect it.</p>` +
+      `<ul class="subdomain-list">` + list.map((s) => `<li><button type="button" class="subdomain-link" data-url="https://${esc(s)}">${esc(s)}</button></li>`).join("") + `</ul>` +
+      `<p class="muted">${esc(d.note || "")}</p>`;
+    el.querySelectorAll(".subdomain-link").forEach((b) => b.addEventListener("click", () => {
+      $("url").value = b.dataset.url;
+      $("inspect-form").requestSubmit();
+    }));
+  } catch (err) {
+    el.innerHTML = `<p>Subdomain lookup failed: ${esc(err.message)}</p>`;
+  }
+}
+
 function showResult(r) {
   lastResult = r;
   $("result").classList.remove("hidden");
@@ -109,6 +137,7 @@ $("inspect-form").addEventListener("submit", async (e) => {
     const d = await r.json();
     if (!r.ok) { $("result").classList.add("hidden"); $("inspect-error").textContent = d.error || "Inspection failed."; $("inspect-error").classList.remove("hidden"); return; }
     showResult(d);
+    loadSubdomains(url);
     saveHistory(d);
     loadHistory();
   } catch (err) {
@@ -126,7 +155,7 @@ document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () 
   document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
   t.classList.add("active");
   const name = t.dataset.tab;
-  ["headers", "body", "tls", "redirects", "cookies"].forEach((n) => $("tab-" + n).classList.toggle("hidden", n !== name));
+  ["headers", "body", "tls", "redirects", "cookies", "subdomains"].forEach((n) => $("tab-" + n).classList.toggle("hidden", n !== name));
 }));
 
 $("copy-curl").addEventListener("click", async () => {

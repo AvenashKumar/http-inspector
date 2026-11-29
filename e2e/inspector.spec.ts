@@ -43,6 +43,47 @@ test.describe("HTTP Inspector", () => {
     await ctx.dispose();
   });
 
+  test("@api-new subdomains for example.com returns only direct children", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/api/subdomains?host=example.com`);
+    expect(res.status(), await res.text()).toBe(200);
+    const data = await res.json();
+    expect(data.host).toBe("example.com");
+    expect(Array.isArray(data.subdomains)).toBe(true);
+    expect(data.subdomains).toContain("www.example.com");
+    for (const sub of data.subdomains) {
+      expect(sub.endsWith(".example.com")).toBe(true);
+      expect(sub.split(".").length).toBe(3);
+    }
+    expect(data.totalFound).toBe(data.subdomains.length);
+    expect(typeof data.note).toBe("string");
+    await ctx.dispose();
+  });
+
+  test("@api-new subdomains of a subdomain returns its direct children", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/api/subdomains?host=app.usmobile.com`);
+    expect(res.status(), await res.text()).toBe(200);
+    const data = await res.json();
+    expect(data.host).toBe("app.usmobile.com");
+    for (const sub of data.subdomains) {
+      expect(sub.endsWith(".app.usmobile.com")).toBe(true);
+      expect(sub.split(".").length).toBe(4);
+    }
+    await ctx.dispose();
+  });
+
+  test("@api-new subdomains rejects a bad host", async () => {
+    const ctx = await api();
+    const bad = await ctx.get(`${baseURL}/api/subdomains?host=not-a-domain`);
+    expect(bad.status()).toBe(400);
+    const local = await ctx.get(`${baseURL}/api/subdomains?host=localhost`);
+    expect(local.status()).toBe(400);
+    const missing = await ctx.get(`${baseURL}/api/subdomains`);
+    expect(missing.status()).toBe(400);
+    await ctx.dispose();
+  });
+
   test("@api redirect chain is recorded when following, and stops at the first redirect when not", async () => {
     const ctx = await api();
     const followed = await inspect(ctx, { method: "GET", url: "https://httpbin.org/redirect/3", followRedirects: true, timeoutMs: 15000 });
@@ -202,6 +243,15 @@ test.describe("HTTP Inspector", () => {
     await page.locator(".tab[data-tab='body']").click();
     await expect(page.locator("#tab-body")).toBeVisible();
     await expect(page.locator("#history")).toContainText("example.com");
+  });
+
+  test("subdomains tab shows direct subdomains after inspect", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='subdomains']").click();
+    await expect(page.locator("#tab-subdomains")).toContainText("www.example.com", { timeout: 30000 });
   });
 
   test("try-example fills the URL and inspects it", async ({ page }) => {

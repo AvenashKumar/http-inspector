@@ -33,6 +33,35 @@ function isPrivateHost(host: string): boolean {
   return false;
 }
 
+// Subdomains come from Certificate Transparency logs, the public record of
+// every TLS certificate issued, so any subdomain with a certificate shows up
+// there. crt.sh exposes them as JSON with no key. This is best effort, not a
+// census: a subdomain with no certificate never appears, and a wildcard
+// certificate (*.example.com) reveals no names.
+const SUBDOMAIN_LOOKUP_TIMEOUT_MS = 15000;
+const SUBDOMAIN_MAX_RETURN = 100;
+const SUBDOMAIN_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Direct children of `host` from a list of certificate names: exactly one
+ * label deeper than the host, lowercased, deduped, sorted. Wildcards, email
+ * addresses, and the host itself are dropped.
+ */
+export function directSubdomains(host: string, names: string[]): string[] {
+  const h = host.toLowerCase();
+  const hostLabels = h.split(".").length;
+  const out = new Set<string>();
+  for (const raw of names) {
+    const name = raw.trim().toLowerCase();
+    if (!name || name.includes("@") || name.includes("*")) continue;
+    if (name === h) continue;
+    if (!name.endsWith("." + h)) continue;
+    if (name.split(".").length !== hostLabels + 1) continue;
+    out.add(name);
+  }
+  return [...out].sort();
+}
+
 function mediaTypeFor(contentType: string | null): "image" | "audio" | "video" | "pdf" | "binary" | "text" {
   const ct = (contentType || "").toLowerCase();
   if (ct.startsWith("image/")) return "image";
@@ -196,6 +225,46 @@ async function fetchTarget(target: URL, env: Env, init: RequestInit): Promise<Re
 
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
+
+  if (parts[1] === "subdomains" && request.method === "GET") {
+    const host = (url.searchParams.get("host") || "").trim().toLowerCase();
+    if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || isPrivateHost(host)) {
+      return json({ error: "Enter a valid public domain name" }, 400);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://crt.sh/?q=%25.${encodeURIComponent(host)}&output=json`, {
+        signal: controller.signal,
+        headers: { "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
+      });
+      if (!res.ok) {
+        return json({ host, subdomains: [], totalFound: 0, error: `Certificate lookup failed with status ${res.status}` });
+      }
+      const text = await res.text();
+      if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) {
+        return json({ host, subdomains: [], totalFound: 0, error: "Too many certificates to list for this domain" });
+      }
+      const certs = JSON.parse(text) as { name_value?: string }[];
+      const names: string[] = [];
+      for (const cert of Array.isArray(certs) ? certs : []) {
+        if (typeof cert?.name_value === "string") names.push(...cert.name_value.split("\n"));
+      }
+      const found = directSubdomains(host, names);
+      return json({
+        host,
+        subdomains: found.slice(0, SUBDOMAIN_MAX_RETURN),
+        totalFound: found.length,
+        truncated: found.length > SUBDOMAIN_MAX_RETURN,
+        note: "From Certificate Transparency logs: only subdomains with a TLS certificate appear here, so this is not a complete list.",
+      });
+    } catch (e: any) {
+      const timedOut = e?.name === "AbortError";
+      return json({ host, subdomains: [], totalFound: 0, error: timedOut ? "Certificate lookup timed out" : `Certificate lookup failed: ${e?.message || "unknown error"}` });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   if (parts[1] === "inspect" && request.method === "POST") {
     const body = await request.json().catch(() => null) as any;
