@@ -322,9 +322,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
     const now = Date.now();
     // 1. Fresh cache first: one D1 row read, no call to the certificate logs.
+    // Only rows saved from crt.sh count as fresh: the fallback source returns
+    // a thinner list, and treating it as fresh would hide subdomains crt.sh
+    // knows about until the cache expires.
     try {
       const cached = await readSubdomainCache(env.DB, host);
-      if (cached && now - cached.fetchedAt < SUBDOMAIN_CACHE_TTL_MS) {
+      if (cached && cached.source === "crt.sh" && now - cached.fetchedAt < SUBDOMAIN_CACHE_TTL_MS) {
         return json({
           host, source: cached.source, cached: true,
           subdomains: cached.subdomains.slice(0, SUBDOMAIN_MAX_RETURN),
@@ -370,10 +373,15 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       return json({ host, subdomains: [], totalFound: 0, error: `Certificate lookup failed: ${lastError?.message || "unknown error"}` });
     }
     const found = directSubdomains(host, names);
-    // 4. Save it for next time. A failure to write never fails the request.
-    try {
-      await writeSubdomainCache(env.DB, host, found, source);
-    } catch {}
+    // 4. Save it for next time, but only when it came from crt.sh: the
+    // fallback source returns a thinner list, and caching that would hide
+    // subdomains crt.sh knows about until the cache expires. A failure to
+    // write never fails the request.
+    if (source === "crt.sh") {
+      try {
+        await writeSubdomainCache(env.DB, host, found, source);
+      } catch {}
+    }
     return json({
       host, source, cached: false,
       subdomains: found.slice(0, SUBDOMAIN_MAX_RETURN),
