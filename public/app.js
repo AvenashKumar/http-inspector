@@ -13,6 +13,8 @@ let hookRequestCount = 0;
 let hookSeenIds = new Set();
 let hookListRendered = false;
 let trySnippetLang = "curl";
+let lastHookList = [];
+let hookMethodFilter = "all";
 
 function setTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
@@ -214,9 +216,9 @@ function loadInboxList() {
     const expired = Date.now() > (x.expiresAt || 0);
     return `<div class="history-row">
       <strong>${esc(x.id)}</strong>
-      <span class="muted">${expired ? "Expired" : "Expires " + new Date(x.expiresAt).toLocaleString()}</span>
-      <button type="button" data-open="${esc(x.id)}">Open</button>
-      <button type="button" data-forget="${esc(x.id)}">Forget</button>
+      <span class="muted">${expired ? "Expired " + fmtRelative(x.expiresAt) : "Expires " + fmtRelative(x.expiresAt)}</span>
+      <button type="button" data-open="${esc(x.id)}" aria-label="Open inbox ${esc(x.id)}">Open</button>
+      <button type="button" data-forget="${esc(x.id)}" aria-label="Forget inbox ${esc(x.id)}">Forget</button>
     </div>`;
   }).join("") : "<p class='muted'>No inboxes yet in this browser.</p>";
   $("inbox-list").querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => openInbox(b.dataset.open)));
@@ -247,7 +249,7 @@ async function openInbox(raw) {
   lastHookKey = "";
   $("inbox").classList.remove("hidden");
   $("inbox-url").textContent = `${location.origin}/hook/${meta.id}`;
-  $("inbox-meta").textContent = `Created ${new Date(meta.createdAt).toLocaleString()}, expires ${new Date(meta.expiresAt).toLocaleString()}.`;
+  $("inbox-meta").textContent = `Created ${new Date(meta.createdAt).toLocaleString()}, expires ${fmtRelative(meta.expiresAt)}.`;
   renderTryIt();
   saveInbox({ id: meta.id, createdAt: meta.createdAt, expiresAt: meta.expiresAt });
   loadInboxList();
@@ -287,6 +289,57 @@ function bodyBytes(s) {
 function headerValue(headers, name) {
   const found = (headers || []).find((h) => h.name && h.name.toLowerCase() === name);
   return found ? found.value : "";
+}
+
+// Infrastructure headers are added by Cloudflare or the browser, not by
+// the sender, so they live in a collapsed section. Everything else is a
+// sender header and stays visible.
+function isInfraHeader(name) {
+  const n = String(name || "").toLowerCase();
+  if (n.startsWith("cf-")) return true;
+  if (n.startsWith("x-forwarded-")) return true;
+  if (n === "x-real-ip") return true;
+  if (n.startsWith("sec-ch-ua")) return true;
+  if (n.startsWith("sec-fetch-")) return true;
+  if (n === "connection" || n === "priority") return true;
+  return false;
+}
+
+// The sender IP is what Cloudflare saw: cf-connecting-ip first, then the
+// first address in x-forwarded-for. Stored rows keep every header, so this
+// is read from the stored headers, not from a new column.
+function senderIp(headers) {
+  const cf = headerValue(headers, "cf-connecting-ip");
+  if (cf) return cf;
+  const xff = headerValue(headers, "x-forwarded-for");
+  if (xff) return xff.split(",")[0].trim();
+  return "";
+}
+
+// Cookie values are never shown in full: a browser cookie, such as a
+// cf_clearance token, must not leak through the display. What is stored in
+// D1 is unchanged, only the display is redacted.
+function displayHeaderValue(name, value) {
+  return String(name || "").toLowerCase() === "cookie" ? "[redacted]" : value;
+}
+
+function prettyBodyText(text) {
+  try { return JSON.stringify(JSON.parse(text), null, 2); } catch (e) { return text; }
+}
+
+// Rebuild a request as cURL from the stored row. The cookie header is left
+// out, like in the display, so copying a request never copies a cookie.
+function hookCurl(x, endpoint) {
+  const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  let cmd = `curl -X ${x.method || "GET"} ${q(endpoint + (x.query || ""))}`;
+  let headers = [];
+  try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
+  for (const h of headers) {
+    if (String(h.name || "").toLowerCase() === "cookie") continue;
+    cmd += ` -H ${q(h.name + ": " + h.value)}`;
+  }
+  if (x.body_text) cmd += ` --data ${q(x.body_text)}`;
+  return cmd;
 }
 
 // "Listening, 3 requests, expires in 23h 41m." The page polls every 3
@@ -404,46 +457,115 @@ async function refreshHooks() {
     const key = hookListKey(list);
     if (key === lastHookKey && $("hook-list").innerHTML) return;
     lastHookKey = key;
-    // Requests that arrived since the last render. On the first render of
-    // an inbox they are all new, so nothing is announced yet.
-    const fresh = list.filter((x) => !hookSeenIds.has(x.id));
-    if (hookListRendered && fresh.length) {
-      const newest = fresh[0];
-      const label = newest.source === "simulate" ? "Test (from this page)" : "Real request";
-      const announce = $("hook-announce");
-      if (announce) announce.textContent = `New request received: ${newest.method}, ${label}.`;
-    }
-    const openIds = new Set(Array.from(document.querySelectorAll(".hook-item[data-id]")).filter((el) => el.open).map((el) => el.dataset.id));
-    $("hook-list").innerHTML = list.length ? `<div style="margin:10px 0"><button type="button" class="btn btn-secondary" id="hook-expand-all">Expand all</button> <button type="button" class="btn btn-secondary" id="hook-collapse-all">Collapse all</button></div>` + list.map((x, i) => {
-      let headers = [];
-      try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
-      const headerText = headers.map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers received.";
-      // The path is the same on every row, so the summary shows what
-      // differs instead: method, kind, time, content type, and size.
-      const label = x.source === "simulate" ? "Test (from this page)" : "Real request";
-      // The newest request auto-expands the first time it is seen, whether
-      // that is on opening the inbox or when it arrives while watching.
-      // The New badge is only for requests that arrived while watching,
-      // so reopening an inbox does not mark every old request as new.
-      const unseen = !hookSeenIds.has(x.id);
-      const isNew = !hookListRendered ? false : unseen;
-      const isNewest = i === 0;
-      const open = openIds.has(x.id) || (isNewest && unseen);
-      const methodClass = "method-" + String(x.method || "").toLowerCase();
-      const contentType = headerValue(headers, "content-type") || "no content type";
-      return `<details class="hook-item" data-id="${esc(x.id)}"${open ? " open" : ""}><summary><span class="method-badge ${esc(methodClass)}">${esc(x.method)}</span> <span class="hook-label">${esc(label)}</span>${isNew ? ` <span class="new-badge">New</span>` : ""} <span class="hook-meta">${new Date(x.received_at).toLocaleString()} · ${esc(contentType)} · ${fmtBytes(bodyBytes(x.body_text || ""))}</span></summary><p class="muted">Headers</p><pre class="tab-body">${esc(headerText)}</pre><p class="muted">Body</p><pre class="tab-body">${esc(x.body_text || "")}</pre></details>`;
-    }).join("") : "<p class='muted'>No requests yet. Send one to the endpoint above.</p>";
-    for (const x of list) hookSeenIds.add(x.id);
-    hookListRendered = true;
-    const expandAll = $("hook-expand-all");
-    if (expandAll) {
-      expandAll.addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = true; }));
-      $("hook-collapse-all").addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = false; }));
-    }
+    renderHookList(list);
   } finally {
     hookPollBusy = false;
   }
 }
+
+// The query string was always stored, in the query column, but the row
+// never showed it. It gets its own table now.
+function hookQueryHtml(x) {
+  if (!x.query) return "";
+  let params = [];
+  try { params = Array.from(new URLSearchParams(x.query).entries()); } catch (e) { params = []; }
+  if (!params.length) return `<p class="muted">Query string</p><pre class="tab-body">${esc(x.query)}</pre>`;
+  return `<p class="muted">Query string</p><table class="hook-query"><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody>` +
+    params.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("") + `</tbody></table>`;
+}
+
+function renderHookList(list) {
+  lastHookList = list;
+  const total = list.length;
+  const shown = hookMethodFilter === "all" ? list : list.filter((x) => (x.method || "") === hookMethodFilter);
+  const countEl = $("hook-count");
+  if (countEl) {
+    countEl.textContent = hookMethodFilter === "all"
+      ? `${total} request${total === 1 ? "" : "s"}`
+      : `${shown.length} of ${total} requests`;
+  }
+  // Requests that arrived since the last render. On the first render of
+  // an inbox they are all new, so nothing is announced yet.
+  const fresh = list.filter((x) => !hookSeenIds.has(x.id));
+  if (hookListRendered && fresh.length) {
+    const newest = fresh[0];
+    const label = newest.source === "simulate" ? "Test (from this page)" : "Real request";
+    const announce = $("hook-announce");
+    if (announce) announce.textContent = `New request received: ${newest.method}, ${label}.`;
+  }
+  const openIds = new Set(Array.from(document.querySelectorAll(".hook-item[data-id]")).filter((el) => el.open).map((el) => el.dataset.id));
+  $("hook-list").innerHTML = shown.length ? `<div style="margin:10px 0"><button type="button" class="btn btn-secondary" id="hook-expand-all">Expand all</button> <button type="button" class="btn btn-secondary" id="hook-collapse-all">Collapse all</button></div>` + shown.map((x, i) => {
+    let headers = [];
+    try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
+    // The path is the same on every row, so the summary shows what
+    // differs instead: method, kind, time, content type, and size.
+    const label = x.source === "simulate" ? "Test (from this page)" : "Real request";
+    // The newest request auto-expands the first time it is seen, whether
+    // that is on opening the inbox or when it arrives while watching.
+    // The New badge is only for requests that arrived while watching,
+    // so reopening an inbox does not mark every old request as new.
+    const unseen = !hookSeenIds.has(x.id);
+    const isNew = !hookListRendered ? false : unseen;
+    const isNewest = i === 0;
+    const open = openIds.has(x.id) || (isNewest && unseen);
+    const methodClass = "method-" + String(x.method || "").toLowerCase();
+    const contentType = headerValue(headers, "content-type") || "no content type";
+    const size = fmtBytes(bodyBytes(x.body_text || ""));
+    const ip = senderIp(headers);
+    const summaryLine = `From ${ip || "unknown sender"} · ${contentType} · ${size}`;
+    const sender = headers.filter((h) => !isInfraHeader(h.name));
+    const infra = headers.filter((h) => isInfraHeader(h.name));
+    const headerLines = (rows) => rows.map((h) => `${h.name}: ${displayHeaderValue(h.name, h.value)}`).join("\n") || "No headers received.";
+    const bodyText = x.body_text || "";
+    return `<details class="hook-item" data-id="${esc(x.id)}"${open ? " open" : ""}><summary><span class="method-badge ${esc(methodClass)}">${esc(x.method)}</span> <span class="hook-label">${esc(label)}</span>${isNew ? ` <span class="new-badge">New</span>` : ""} <span class="hook-meta">${new Date(x.received_at).toLocaleString()} · ${esc(contentType)} · ${size}</span></summary><p class="hook-summary">${esc(summaryLine)}</p>${hookQueryHtml(x)}<p class="muted">Sender headers</p><pre class="tab-body">${esc(headerLines(sender))}</pre>${infra.length ? `<details><summary>Infrastructure headers (${infra.length})</summary><pre class="tab-body">${esc(headerLines(infra))}</pre></details>` : ""}<p class="muted">Body</p><div class="body-tabs" role="group" aria-label="Body view"><button type="button" class="body-tab active" data-action="body-tab" data-body-tab="pretty">Pretty</button><button type="button" class="body-tab" data-action="body-tab" data-body-tab="raw">Raw</button></div><pre class="tab-body body-pretty">${esc(prettyBodyText(bodyText))}</pre><pre class="tab-body body-raw hidden">${esc(bodyText)}</pre><div class="hook-actions"><button type="button" data-action="copy-body">Copy body</button><button type="button" data-action="copy-curl">Copy as cURL</button><button type="button" data-action="delete-request">Delete request</button></div></details>`;
+  }).join("") : (total ? "<p class='muted'>No requests with this method yet.</p>" : "<p class='muted'>No requests yet. Send one to the endpoint above.</p>");
+  for (const x of list) hookSeenIds.add(x.id);
+  hookListRendered = true;
+  const expandAll = $("hook-expand-all");
+  if (expandAll) {
+    expandAll.addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = true; }));
+    $("hook-collapse-all").addEventListener("click", () => document.querySelectorAll(".hook-item").forEach((d) => { d.open = false; }));
+  }
+}
+
+// Per-request actions live on the list container, not on each row, so they
+// survive the poll re-rendering the rows underneath them.
+$("hook-list").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const item = btn.closest(".hook-item");
+  if (btn.dataset.action === "body-tab") {
+    if (!item) return;
+    const tab = btn.dataset.bodyTab;
+    item.querySelectorAll(".body-tab").forEach((b) => b.classList.toggle("active", b === btn));
+    item.querySelector(".body-pretty").classList.toggle("hidden", tab !== "pretty");
+    item.querySelector(".body-raw").classList.toggle("hidden", tab !== "raw");
+    return;
+  }
+  const id = item ? item.dataset.id : null;
+  const req = lastHookList.find((x) => x.id === id);
+  if (!req || !inboxId) return;
+  if (btn.dataset.action === "copy-body") {
+    try { await navigator.clipboard.writeText(req.body_text || ""); btn.textContent = "Copied."; } catch (err) { btn.textContent = "Copy failed."; }
+  } else if (btn.dataset.action === "copy-curl") {
+    try { await navigator.clipboard.writeText(hookCurl(req, $("inbox-url").textContent.trim())); btn.textContent = "Copied."; } catch (err) { btn.textContent = "Copy failed."; }
+  } else if (btn.dataset.action === "delete-request") {
+    await fetch(`/api/webhooks/${inboxId}/requests/${encodeURIComponent(id)}`, { method: "DELETE" });
+    refreshHooks();
+  }
+});
+
+$("hook-method-filter").addEventListener("change", () => {
+  hookMethodFilter = $("hook-method-filter").value;
+  renderHookList(lastHookList);
+});
+
+$("hook-clear-all").addEventListener("click", async () => {
+  if (!inboxId) return;
+  if (!window.confirm || !window.confirm(`Delete all ${hookRequestCount} requests in this inbox?`)) return;
+  await fetch(`/api/webhooks/${inboxId}/requests`, { method: "DELETE" });
+  refreshHooks();
+});
 $("create-inbox").addEventListener("click", async () => {
   const r = await fetch("/api/webhooks", { method: "POST" });
   const d = await r.json();
@@ -454,7 +576,7 @@ $("create-inbox").addEventListener("click", async () => {
   lastHookKey = "";
   $("inbox").classList.remove("hidden");
   $("inbox-url").textContent = d.endpoint;
-  $("inbox-meta").textContent = `Created ${new Date().toLocaleString()}, expires ${new Date(d.expiresAt).toLocaleString()}.`;
+  $("inbox-meta").textContent = `Created ${new Date().toLocaleString()}, expires ${fmtRelative(d.expiresAt)}.`;
   renderTryIt();
   saveInbox({ id: d.id, createdAt: Date.now(), expiresAt: d.expiresAt });
   loadInboxList();
@@ -507,3 +629,4 @@ loadHistory();
 loadInboxList();
 const inboxParam = new URLSearchParams(location.search).get("inbox");
 if (inboxParam) openInbox(inboxParam);
+
