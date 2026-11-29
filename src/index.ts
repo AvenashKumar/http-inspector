@@ -62,6 +62,95 @@ export function directSubdomains(host: string, names: string[]): string[] {
   return [...out].sort();
 }
 
+// Subdomain results are cached in D1, one row per host, so a repeat lookup
+// is a single row read instead of another call to the certificate logs.
+// The cache lives for a day; when both live sources fail, a stale row is
+// still served rather than an error.
+const SUBDOMAIN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const SUBDOMAIN_NOTE = "From Certificate Transparency logs: only subdomains with a TLS certificate appear here, so this is not a complete list.";
+
+export interface SubdomainCacheRow {
+  subdomains: string[];
+  source: string;
+  fetchedAt: number;
+}
+
+export async function readSubdomainCache(db: D1Database, host: string): Promise<SubdomainCacheRow | null> {
+  const row = await db.prepare("SELECT subdomains_json, source, fetched_at FROM subdomain_cache WHERE host = ?").bind(host).first<{ subdomains_json: string; source: string; fetched_at: number }>();
+  if (!row) return null;
+  let subdomains: string[] = [];
+  try {
+    subdomains = JSON.parse(row.subdomains_json);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(subdomains)) return null;
+  return { subdomains, source: row.source, fetchedAt: row.fetched_at };
+}
+
+export async function writeSubdomainCache(db: D1Database, host: string, subdomains: string[], source: string): Promise<void> {
+  await db.prepare("INSERT OR REPLACE INTO subdomain_cache (host, subdomains_json, source, fetched_at) VALUES (?, ?, ?, ?)").bind(host, JSON.stringify(subdomains), source, Date.now()).run();
+}
+
+// Certificate Transparency has more than one public frontend. crt.sh is
+// tried first, with a couple of retries on server errors; Cert Spotter is
+// the fallback when crt.sh still fails. Both need no key.
+export async function fetchCrtShNames(host: string): Promise<string[]> {
+  let lastError: any = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://crt.sh/?q=%25.${encodeURIComponent(host)}&output=json`, {
+        signal: controller.signal,
+        headers: { "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
+      });
+      if (res.ok) {
+        const text = await res.text();
+        if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+        const certs = JSON.parse(text) as { name_value?: string }[];
+        const names: string[] = [];
+        for (const cert of Array.isArray(certs) ? certs : []) {
+          if (typeof cert?.name_value === "string") names.push(...cert.name_value.split("\n"));
+        }
+        return names;
+      }
+      lastError = new Error(`crt.sh failed with status ${res.status}`);
+      await res.text().catch(() => {});
+      if (res.status < 500 || res.status >= 600) break;
+    } catch (e: any) {
+      lastError = e;
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || new Error("crt.sh lookup failed");
+}
+
+export async function fetchCertSpotterNames(host: string): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+  try {
+    const res = await fetch(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(host)}&include_subdomains=true&expand=dns_names`, {
+      signal: controller.signal,
+      headers: { "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
+    });
+    if (!res.ok) throw new Error(`Cert Spotter failed with status ${res.status}`);
+    const text = await res.text();
+    if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+    const issuances = JSON.parse(text) as { dns_names?: string[] }[];
+    const names: string[] = [];
+    for (const item of Array.isArray(issuances) ? issuances : []) {
+      if (Array.isArray(item?.dns_names)) names.push(...item.dns_names);
+    }
+    return names;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function mediaTypeFor(contentType: string | null): "image" | "audio" | "video" | "pdf" | "binary" | "text" {
   const ct = (contentType || "").toLowerCase();
   if (ct.startsWith("image/")) return "image";
@@ -231,39 +320,67 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || isPrivateHost(host)) {
       return json({ error: "Enter a valid public domain name" }, 400);
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+    const now = Date.now();
+    // 1. Fresh cache first: one D1 row read, no call to the certificate logs.
     try {
-      const res = await fetch(`https://crt.sh/?q=%25.${encodeURIComponent(host)}&output=json`, {
-        signal: controller.signal,
-        headers: { "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
-      });
-      if (!res.ok) {
-        return json({ host, subdomains: [], totalFound: 0, error: `Certificate lookup failed with status ${res.status}` });
+      const cached = await readSubdomainCache(env.DB, host);
+      if (cached && now - cached.fetchedAt < SUBDOMAIN_CACHE_TTL_MS) {
+        return json({
+          host, source: cached.source, cached: true,
+          subdomains: cached.subdomains.slice(0, SUBDOMAIN_MAX_RETURN),
+          totalFound: cached.subdomains.length,
+          truncated: cached.subdomains.length > SUBDOMAIN_MAX_RETURN,
+          note: SUBDOMAIN_NOTE + " Served from the saved list, refreshed at most once a day.",
+        });
       }
-      const text = await res.text();
-      if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) {
-        return json({ host, subdomains: [], totalFound: 0, error: "Too many certificates to list for this domain" });
-      }
-      const certs = JSON.parse(text) as { name_value?: string }[];
-      const names: string[] = [];
-      for (const cert of Array.isArray(certs) ? certs : []) {
-        if (typeof cert?.name_value === "string") names.push(...cert.name_value.split("\n"));
-      }
-      const found = directSubdomains(host, names);
-      return json({
-        host,
-        subdomains: found.slice(0, SUBDOMAIN_MAX_RETURN),
-        totalFound: found.length,
-        truncated: found.length > SUBDOMAIN_MAX_RETURN,
-        note: "From Certificate Transparency logs: only subdomains with a TLS certificate appear here, so this is not a complete list.",
-      });
-    } catch (e: any) {
-      const timedOut = e?.name === "AbortError";
-      return json({ host, subdomains: [], totalFound: 0, error: timedOut ? "Certificate lookup timed out" : `Certificate lookup failed: ${e?.message || "unknown error"}` });
-    } finally {
-      clearTimeout(timer);
+    } catch {
+      // The cache table may not exist yet (migration not applied): fall
+      // through to the live sources instead of failing the request.
     }
+    // 2. Live: crt.sh with retries on server errors, then Cert Spotter.
+    let names: string[] = [];
+    let source = "";
+    let lastError: any = null;
+    try {
+      names = await fetchCrtShNames(host);
+      source = "crt.sh";
+    } catch (e: any) {
+      lastError = e;
+      try {
+        names = await fetchCertSpotterNames(host);
+        source = "Cert Spotter";
+      } catch (e2: any) {
+        lastError = e2;
+      }
+    }
+    if (!source) {
+      // 3. Both live sources failed: serve a stale saved list if one exists.
+      try {
+        const stale = await readSubdomainCache(env.DB, host);
+        if (stale) {
+          return json({
+            host, source: stale.source, cached: true, stale: true,
+            subdomains: stale.subdomains.slice(0, SUBDOMAIN_MAX_RETURN),
+            totalFound: stale.subdomains.length,
+            truncated: stale.subdomains.length > SUBDOMAIN_MAX_RETURN,
+            note: SUBDOMAIN_NOTE + " Showing the last saved list because the live lookup failed.",
+          });
+        }
+      } catch {}
+      return json({ host, subdomains: [], totalFound: 0, error: `Certificate lookup failed: ${lastError?.message || "unknown error"}` });
+    }
+    const found = directSubdomains(host, names);
+    // 4. Save it for next time. A failure to write never fails the request.
+    try {
+      await writeSubdomainCache(env.DB, host, found, source);
+    } catch {}
+    return json({
+      host, source, cached: false,
+      subdomains: found.slice(0, SUBDOMAIN_MAX_RETURN),
+      totalFound: found.length,
+      truncated: found.length > SUBDOMAIN_MAX_RETURN,
+      note: SUBDOMAIN_NOTE,
+    });
   }
 
   if (parts[1] === "inspect" && request.method === "POST") {

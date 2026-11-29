@@ -49,6 +49,7 @@ test.describe("HTTP Inspector", () => {
     expect(res.status(), await res.text()).toBe(200);
     const data = await res.json();
     expect(data.host).toBe("example.com");
+    expect(["crt.sh", "Cert Spotter"]).toContain(data.source);
     expect(Array.isArray(data.subdomains)).toBe(true);
     expect(data.subdomains).toContain("www.example.com");
     for (const sub of data.subdomains) {
