@@ -334,6 +334,40 @@ test.describe("HTTP Inspector", () => {
     await ctx.dispose();
   });
 
+  test("@api-new inspect blocks private and local targets", async () => {
+    const ctx = await api();
+    for (const url of ["http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://localhost:8080/", "http://10.0.0.5/", "http://192.168.1.1/"]) {
+      const res = await inspect(ctx, { method: "GET", url, followRedirects: true, timeoutMs: 10000 });
+      expect(res.status()).toBe(400);
+      expect(await res.text()).toContain("Private and local addresses are blocked");
+    }
+    await ctx.dispose();
+  });
+
+  test("@api-new inspect blocks non-allowed ports", async () => {
+    const ctx = await api();
+    const res = await inspect(ctx, { method: "GET", url: "https://example.com:9999/", followRedirects: true, timeoutMs: 10000 });
+    expect(res.status()).toBe(400);
+    expect(await res.text()).toContain("Only ports 80, 443, 8080, and 8443 are allowed");
+    await ctx.dispose();
+  });
+
+  test("@api-new inspect blocks a redirect to an internal target", async () => {
+    const ctx = await api();
+    const res = await inspect(ctx, { method: "GET", url: "https://httpbin.org/redirect-to?url=http://127.0.0.1/", followRedirects: true, timeoutMs: 15000 });
+    expect(res.status()).toBe(400);
+    expect(await res.text()).toContain("Redirect blocked");
+    await ctx.dispose();
+  });
+
+  test("@api-new inspect rejects an oversized request body", async () => {
+    const ctx = await api();
+    const res = await inspect(ctx, { method: "POST", url: "https://example.com", body: "x".repeat(250 * 1024), followRedirects: false, timeoutMs: 10000 });
+    expect(res.status()).toBe(400);
+    expect(await res.text()).toContain("Request body too large");
+    await ctx.dispose();
+  });
+
   test("homepage loads with request bar, theme toggle, and favicon", async ({ page }) => {
     await page.goto("/");
     await expect(page.locator("#url")).toBeVisible();

@@ -18,7 +18,9 @@ Check status, headers, timing, and redirects for any URL, from the server side, 
 
 Workers fetch does not expose DNS, TCP, or TLS timing, or the TLS version and cipher for the outgoing connection. This app reports total time, time to first byte, and download time, and shows DNS, TCP, and TLS as not available. It does not invent those numbers. The prototype used simulated timings. The real app uses real timings only.
 
-Private and local addresses are blocked, to avoid server side request forgery.
+Private and local addresses are blocked, to avoid server side request forgery. The check runs on the hostname itself (localhost, 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, ::1, fc00::/7, fe80::/10, *.local, *.internal), on every IP the hostname resolves to via Cloudflare DNS-over-HTTPS, and again on every redirect hop before it is followed. Only http and https, and only ports 80, 443, 8080, and 8443. Honest limit: the DNS check and the Worker's own fetch use different resolvers, so if a hostname's DNS changes between the check and the fetch, a private address could still be reached. The check closes the stable cases (a name that already resolves privately, a redirect to a private address); it cannot close a record that flips in between. The rate limit is per isolate in memory, so it is a brake, not a hard global quota.
+
+Outgoing fetches identify themselves as HTTP-Inspector/1.0 (+https://http.avenash-kumar.com), time out after at most 30 seconds per hop, and read at most 5 MB of a response body. Write methods (POST, PUT, PATCH, DELETE) are rate limited more strictly than GETs, and the body forwarded to the target is capped at 200 KB.
 
 ## Security
 
@@ -26,7 +28,9 @@ Private and local addresses are blocked, to avoid server side request forgery.
 - Webhook inbox ids are 128-bit random (32 hex chars). Old 8-char ids still resolve until they expire. Unknown and expired ids return the same 404 on every endpoint, so a guessed id reveals nothing.
 - Secret-bearing headers (authorization, proxy-authorization, x-api-key, x-auth-token, cookie, set-cookie) are redacted at storage time, so D1 never holds them, and redacted again on display. The UI states the retention: headers and sender IP are kept for 24 hours.
 - Webhook bodies over 256 KB are rejected with 413 and not stored. At most 100 requests are kept per inbox; older ones are dropped.
-- Rate limiting is in-memory and per IP (no D1 cost): 10 inbox creates a minute, 120 hook posts a minute per IP and inbox, 60 inbox reads a minute. It resets when the isolate restarts and each isolate keeps its own counters, so it is a brake on abuse, not a hard global quota.
+- Rate limiting is in-memory and per IP (no D1 cost): 10 inbox creates a minute, 120 hook posts a minute per IP and inbox, 60 inbox reads a minute, 60 inspections a minute, 20 write inspections a minute. It resets when the isolate restarts and each isolate keeps its own counters, so it is a brake on abuse, not a hard global quota.
+- Inspection history stores a sanitized copy in the visitor's browser: secret response headers are redacted and cookies are dropped, and auth headers are left out of Copy as cURL. Fetched content is rendered as text or inside a preview element, never injected as HTML; the escaper covers quotes as well as angle brackets, so a crafted URL cannot break out of an attribute.
+- The webhook inbox reopen link uses the fragment (#inbox=<id>), not the query string, so the id is never sent to the server. External links that open a new tab carry rel="noopener noreferrer".
 
 ## Tech
 
