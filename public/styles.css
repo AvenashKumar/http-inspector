@@ -125,3 +125,10 @@ code{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddi
 .cert-valid{color:#4ADE80;font-weight:700}
 .cert-expired{color:#F87171;font-weight:700}
 @media(max-width:640px){.card{padding:20px}.bar-row{grid-template-columns:80px 1fr 70px}}
+.status-explain{background:var(--pale);border:1px solid var(--border);border-radius:12px;padding:12px 16px;color:var(--ink);margin:0 0 4px}
+.subdomain-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
+.subdomain-filter{flex:1;min-width:200px;border:1px solid var(--border);border-radius:12px;padding:10px 12px;font:600 14px Manrope,sans-serif;background:var(--card);color:var(--ink)}
+.cookie-warn{color:#DC2626;font-weight:700}
+.curl-import-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.share-panel{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.share-panel h3{width:100%;color:var(--ink);margin:0 0 4px}

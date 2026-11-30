@@ -65,6 +65,14 @@
             <textarea id="headers" rows="3" placeholder="X-Api-Key: abc123&#10;Accept: application/json"></textarea>
             <textarea id="body" rows="3" placeholder="Request body, for POST, PUT, or PATCH"></textarea>
           </details>
+          <details class="advanced curl-import"><summary>Import from cURL</summary>
+            <textarea id="curl-input" rows="3" placeholder="curl -X POST https://example.com/api -H &quot;Content-Type: application/json&quot; -d &quot;{&quot;key&quot;: &quot;value&quot;}&quot;"></textarea>
+            <div class="curl-import-actions">
+              <button class="btn btn-secondary" type="button" id="curl-import-btn">Import</button>
+              <span id="curl-import-msg" class="copy-msg"></span>
+            </div>
+            <p class="muted">The pasted command stays in this page only. It is not saved anywhere, and secret headers in it are left out when you copy the request back out.</p>
+          </details>
         </div>
       </form>
 
@@ -78,6 +86,7 @@
           <div class="stat"><span>Content type</span><strong id="r-type">, </strong></div>
         </div>
         <p id="r-verdict" class="verdict"></p>
+        <p id="r-status-explain" class="status-explain hidden"></p>
         <div class="waterfall" id="waterfall"></div>
         <details class="timing-note"><summary>Why are DNS, TCP, and TLS not shown?</summary><p>Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated. Total, time to first byte, and download are real.</p></details>
         <div class="tabs">
@@ -97,6 +106,8 @@
         <div class="share-panel">
           <h3>Share and reproduce</h3>
           <button class="btn btn-secondary" type="button" id="copy-curl">Copy as cURL</button>
+          <button class="btn btn-secondary" type="button" id="copy-fetch">Copy as fetch</button>
+          <button class="btn btn-secondary" type="button" id="copy-python">Copy as Python</button>
           <button class="btn btn-secondary" type="button" id="export-json">Export JSON</button>
           <span id="copy-msg" class="copy-msg"></span>
         </div>

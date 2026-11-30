@@ -100,6 +100,55 @@ function loadHistory() {
 }
 $("clear-history").addEventListener("click", () => { try { localStorage.removeItem(HISTORY_KEY); } catch (e) {} loadHistory(); });
 
+// --- Subdomains tab: filter, count, Copy all, Export ---
+// The list comes from Certificate Transparency logs, so only names with
+// certificates appear. The note from the API says so on every render.
+let lastSubdomains = null;
+
+function renderSubdomains(query, keepFocus) {
+  const el = $("tab-subdomains");
+  if (!lastSubdomains) return;
+  const { host, list, totalFound, truncated, note } = lastSubdomains;
+  const q = (query || "").toLowerCase();
+  const shown = list.filter((s) => !q || s.toLowerCase().includes(q));
+  const count = truncated
+    ? `Showing ${list.length} of ${totalFound} direct subdomains`
+    : `${totalFound} direct subdomain${totalFound === 1 ? "" : "s"}`;
+  el.innerHTML = `<p><strong>${esc(count)}</strong> of ${esc(host)}. Click one to inspect it.</p>` +
+    `<div class="subdomain-toolbar"><input id="subdomain-filter" class="subdomain-filter" type="search" placeholder="Filter subdomains..." value="${esc(query || "")}" aria-label="Filter subdomains"><button class="btn btn-secondary" type="button" id="subdomain-copy-all">Copy all</button><button class="btn btn-secondary" type="button" id="subdomain-export">Export</button><span id="subdomain-copy-msg" class="copy-msg"></span></div>` +
+    (shown.length
+      ? `<ul class="subdomain-list">` + shown.map((s) => `<li><button type="button" class="subdomain-link" data-url="https://${esc(s)}">${esc(s)}</button></li>`).join("") + `</ul>`
+      : `<p class="muted">No subdomains match "${esc(query || "")}".</p>`) +
+    `<p class="muted">${esc(note || "")}</p>`;
+  const input = $("subdomain-filter");
+  input.addEventListener("input", () => renderSubdomains(input.value, true));
+  if (keepFocus) {
+    input.focus();
+    try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) {}
+  }
+  el.querySelectorAll(".subdomain-link").forEach((b) => b.addEventListener("click", () => {
+    $("url").value = b.dataset.url;
+    $("inspect-form").requestSubmit();
+  }));
+  // Copy all and Export take the full list, not just the filtered view,
+  // since that is what "all" means. The message states the count.
+  $("subdomain-copy-all").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(list.join("\n"));
+      $("subdomain-copy-msg").textContent = `Copied ${list.length} subdomain${list.length === 1 ? "" : "s"}.`;
+    } catch (e) { $("subdomain-copy-msg").textContent = "Copy failed."; }
+  });
+  $("subdomain-export").addEventListener("click", () => {
+    const blob = new Blob([list.join("\n") + "\n"], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `subdomains-${host}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    $("subdomain-copy-msg").textContent = "Downloaded.";
+  });
+}
+
 async function loadSubdomains(url) {
   const el = $("tab-subdomains");
   let host = "";
@@ -108,21 +157,9 @@ async function loadSubdomains(url) {
   try {
     const r = await fetch(`/api/subdomains?host=${encodeURIComponent(host)}`);
     const d = await r.json();
-    if (!r.ok) { el.innerHTML = `<p>${esc(d.error || "Subdomain lookup failed.")}</p>`; return; }
-    if (d.error) { el.innerHTML = `<p>${esc(d.error)}</p><p class="muted">${esc(d.note || "")}</p>`; return; }
-    const list = d.subdomains || [];
-    const count = d.truncated ? `Showing ${list.length} of ${d.totalFound} direct subdomains` : `${d.totalFound} direct subdomain${d.totalFound === 1 ? "" : "s"}`;
-    if (!list.length) {
-      el.innerHTML = `<p>No subdomains with TLS certificates found for ${esc(host)}.</p><p class="muted">${esc(d.note || "")}</p>`;
-      return;
-    }
-    el.innerHTML = `<p><strong>${esc(count)}</strong> of ${esc(host)}. Click one to inspect it.</p>` +
-      `<ul class="subdomain-list">` + list.map((s) => `<li><button type="button" class="subdomain-link" data-url="https://${esc(s)}">${esc(s)}</button></li>`).join("") + `</ul>` +
-      `<p class="muted">${esc(d.note || "")}</p>`;
-    el.querySelectorAll(".subdomain-link").forEach((b) => b.addEventListener("click", () => {
-      $("url").value = b.dataset.url;
-      $("inspect-form").requestSubmit();
-    }));
+    if (!r.ok || d.error) { el.innerHTML = `<p>${esc(d.error || "Subdomain lookup failed.")}</p><p class="muted">${esc(d.note || "")}</p>`; return; }
+    lastSubdomains = { host, list: d.subdomains || [], totalFound: d.totalFound || 0, truncated: !!d.truncated, note: d.note || "" };
+    renderSubdomains("");
   } catch (err) {
     el.innerHTML = `<p>Subdomain lookup failed: ${esc(err.message)}</p>`;
   }
@@ -235,6 +272,88 @@ async function loadCert(url) {
   }
 }
 
+// --- Status explanations: what a 3xx, 4xx, or 5xx means, in plain words ---
+// A 2xx needs none, the verdict already says OK. Each entry says what the
+// status means and what to check next.
+const STATUS_EXPLANATIONS = {
+  301: "Moved permanently: this URL has a new home. Update bookmarks and links to the final URL.",
+  302: "Found: a temporary redirect. The final URL is the one that answered, the old one still works.",
+  303: "See other: the server asks for a GET on another URL, usually after a form was submitted.",
+  304: "Not modified: the cached copy is still fresh, so there is nothing new to fetch.",
+  307: "Temporary redirect: same as 302, but the method and body are kept on the next request.",
+  308: "Permanent redirect: same as 301, but the method and body are kept on the next request.",
+  400: "Bad request: the server could not understand the request. Check the URL, the query string, and the body format.",
+  401: "Unauthorized: this request needs login credentials. A missing login gives 401, while a login without access gives 403, so check the auth header or token first.",
+  403: "Forbidden: the server understood the request but refuses it. This is about permission, not login: a missing login gives 401, a login without access gives 403.",
+  404: "Not found: nothing lives at this URL. Check the spelling, or the page was moved or deleted.",
+  405: "Method not allowed: this URL exists but does not accept this method. Try GET, or check the API docs for the right verb.",
+  408: "Request timeout: the server gave up waiting for the request. Try again, it may be a slow network.",
+  409: "Conflict: the request clashes with the current state, for example a duplicate or an outdated version. Check what changed since the last successful request.",
+  410: "Gone: this URL used to exist and was removed on purpose. Update the link, it is not coming back.",
+  413: "Content too large: the request body is bigger than the server accepts. Send less data, or split the upload.",
+  415: "Unsupported media type: the server does not accept this content type. Check the Content-Type header and the body format.",
+  422: "Unprocessable: the server understood the request but the data fails validation. Check the body fields against the API docs.",
+  429: "Too many requests: you hit a rate limit. Wait before retrying, and check the Retry-After header for how long.",
+  500: "Internal server error: something broke on the target server. There is nothing to fix on your side, try again later.",
+  501: "Not implemented: the server does not support this method or feature. Check the API docs for what it accepts.",
+  502: "Bad gateway: the server in front failed to get a good answer from the upstream server behind it. The upstream is down or broken, retry later.",
+  503: "Service unavailable: the server is temporarily down or overloaded. Wait and retry.",
+  504: "Gateway timeout: the upstream server took too long to answer. Retry later, the target may be slow or down.",
+};
+function statusExplanation(status) {
+  if (status == null || status < 300) return "";
+  if (STATUS_EXPLANATIONS[status]) return STATUS_EXPLANATIONS[status];
+  if (status < 400) return "Redirect: follow the Location header to reach the final URL.";
+  if (status < 500) return "Client error: check the URL, method, headers, and auth.";
+  return "Server error: the target server returned an error status. Try again later.";
+}
+
+// --- Cookies tab: parse each Set-Cookie and check its flags ---
+// One row per cookie: name, value, and whether HttpOnly, Secure, and
+// SameSite are set. A missing flag is a warning, not a failure: a cookie
+// that JavaScript never reads does not need HttpOnly, but a session cookie
+// without Secure and SameSite is worth a second look. SameSite=None without
+// Secure is rejected by browsers, so that gets its own warning.
+function parseSetCookie(raw) {
+  const parts = String(raw || "").split(";").map((p) => p.trim()).filter(Boolean);
+  const first = parts.shift() || "";
+  const eq = first.indexOf("=");
+  const name = eq >= 0 ? first.slice(0, eq).trim() : first.trim();
+  const value = eq >= 0 ? first.slice(eq + 1).trim() : "";
+  const attrs = {};
+  for (const p of parts) {
+    const i = p.indexOf("=");
+    if (i < 0) attrs[p.toLowerCase()] = true;
+    else attrs[p.slice(0, i).trim().toLowerCase()] = p.slice(i + 1).trim();
+  }
+  return { name, value, attrs };
+}
+function renderCookies(cookies) {
+  const el = $("tab-cookies");
+  const list = cookies || [];
+  if (!list.length) { el.textContent = "No set-cookie headers."; return; }
+  const rows = list.map(parseSetCookie);
+  const warnings = [];
+  for (const c of rows) {
+    const missing = [];
+    if (!c.attrs.httponly) missing.push("HttpOnly");
+    if (!c.attrs.secure) missing.push("Secure");
+    if (!("samesite" in c.attrs)) missing.push("SameSite");
+    if (missing.length) warnings.push(`${c.name || "(unnamed cookie)"} is missing ${missing.join(", ")}`);
+    if (String(c.attrs.samesite || "").toLowerCase() === "none" && !c.attrs.secure) {
+      warnings.push(`${c.name || "(unnamed cookie)"} sets SameSite=None without Secure, browsers will reject it`);
+    }
+  }
+  const checkCell = (ok) => ok ? `<span class="badge-pass">Yes</span>` : `<span class="badge-fail">Missing</span>`;
+  el.innerHTML = (warnings.length
+    ? `<p class="cookie-warn">Warning: ${esc(warnings.join("; "))}.</p>`
+    : `<p class="muted">All cookies set HttpOnly, Secure, and SameSite.</p>`) +
+    `<table class="hook-query"><thead><tr><th>Cookie</th><th>Value</th><th>HttpOnly</th><th>Secure</th><th>SameSite</th></tr></thead><tbody>` +
+    rows.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.value.length > 80 ? c.value.slice(0, 80) + "..." : c.value)}</td><td>${checkCell(!!c.attrs.httponly)}</td><td>${checkCell(!!c.attrs.secure)}</td><td>${"samesite" in c.attrs ? esc(String(c.attrs.samesite || "set")) : `<span class="badge-fail">Missing</span>`}</td></tr>`).join("") +
+    `</tbody></table>` +
+    `<p class="muted">HttpOnly keeps JavaScript from reading the cookie, Secure sends it only over HTTPS, and SameSite limits when the browser sends it to other sites.</p>`;
+}
+
 function showResult(r) {
   lastResult = r;
   $("result").classList.remove("hidden");
@@ -246,6 +365,10 @@ function showResult(r) {
   $("r-size").textContent = fmtBytes(r.sizeBytes);
   $("r-type").textContent = r.contentType || "n/a";
   $("r-verdict").textContent = r.verdict || (r.error ? r.error : "");
+  const explain = $("r-status-explain");
+  const explainText = statusExplanation(r.status);
+  if (explainText) { explain.textContent = explainText; explain.classList.remove("hidden"); }
+  else { explain.textContent = ""; explain.classList.add("hidden"); }
   // The banner sits above the scoreboard, so a redirect is visible without
   // opening the Redirects tab.
   const banner = $("r-redirect-banner");
@@ -271,7 +394,7 @@ function showResult(r) {
   // final URL after redirects, not the requested one.
   loadCert(r.finalUrl || r.url);
   $("tab-redirects").textContent = (r.redirects && r.redirects.length) ? r.redirects.map((x) => `${x.status} -> ${x.location} (${x.ms} ms)`).join("\n") : "No redirects followed.";
-  $("tab-cookies").textContent = (r.cookies && r.cookies.length) ? r.cookies.join("\n") : "No set-cookie headers.";
+  renderCookies(r.cookies);
   // Shareable link: the address bar now reflects this inspection, so the
   // same URL can be pasted to someone else and it runs again on open.
   try {
@@ -324,6 +447,157 @@ $("copy-curl").addEventListener("click", async () => {
   (lastRequest.headers || []).forEach((h) => { if (!isSecretHeader(h.name)) cmd += ` -H '${h.name}: ${h.value}'`; });
   if (lastRequest.body) cmd += ` --data '${lastRequest.body}'`;
   try { await navigator.clipboard.writeText(cmd); $("copy-msg").textContent = "Copied."; } catch (e) { $("copy-msg").textContent = cmd; }
+});
+
+// The copy formats below share the same rule as Copy as cURL: secret
+// headers are left out in every format, never just in one.
+function publicRequestHeaders() {
+  return (lastRequest.headers || []).filter((h) => !isSecretHeader(h.name));
+}
+function buildFetchSnippet() {
+  const req = lastRequest;
+  const headers = publicRequestHeaders();
+  const lines = [`fetch(${JSON.stringify(req.url)}, {`, `  method: ${JSON.stringify(req.method)},`];
+  if (headers.length) {
+    const obj = {};
+    for (const h of headers) obj[h.name] = h.value;
+    lines.push(`  headers: ${JSON.stringify(obj, null, 2).split("\n").join("\n  ")},`);
+  }
+  if (req.body) lines.push(`  body: ${JSON.stringify(req.body)},`);
+  lines.push("});");
+  return lines.join("\n");
+}
+function buildPythonSnippet() {
+  const req = lastRequest;
+  const headers = publicRequestHeaders();
+  const method = String(req.method || "GET").toLowerCase();
+  const simple = ["get", "post", "put", "patch", "delete", "head", "options"];
+  const args = [JSON.stringify(req.url)];
+  if (headers.length) {
+    const obj = {};
+    for (const h of headers) obj[h.name] = h.value;
+    args.push(`headers=${JSON.stringify(obj)}`);
+  }
+  if (req.body) args.push(`data=${JSON.stringify(req.body)}`);
+  const call = simple.includes(method)
+    ? `requests.${method}(${args.join(", ")})`
+    : `requests.request(${JSON.stringify(req.method)}, ${args.join(", ")})`;
+  return `import requests\n\n${call}`;
+}
+$("copy-fetch").addEventListener("click", async () => {
+  if (!lastRequest || !lastResult) return;
+  const snippet = buildFetchSnippet();
+  try { await navigator.clipboard.writeText(snippet); $("copy-msg").textContent = "Copied as fetch."; } catch (e) { $("copy-msg").textContent = snippet; }
+});
+$("copy-python").addEventListener("click", async () => {
+  if (!lastRequest || !lastResult) return;
+  const snippet = buildPythonSnippet();
+  try { await navigator.clipboard.writeText(snippet); $("copy-msg").textContent = "Copied as Python."; } catch (e) { $("copy-msg").textContent = snippet; }
+});
+
+// --- Import from cURL: paste a curl command, fill the form ---
+// Tokenize like a shell: single quotes, double quotes, backslash escapes,
+// and line continuations. $'...' and $"..." lose the $, the quotes still
+// group the text. Returns null on unbalanced quotes.
+function tokenizeCurl(cmd) {
+  const text = String(cmd || "").replace(/\$'/g, "'").replace(/\$"/g, '"').replace(/\\\r?\n/g, " ");
+  const tokens = [];
+  let cur = "", quote = null, escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) { cur += ch; escaped = false; continue; }
+    if (ch === "\\" && quote !== "'") { escaped = true; continue; }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (/\s/.test(ch)) { if (cur) { tokens.push(cur); cur = ""; } continue; }
+    cur += ch;
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+const CURL_DATA_FLAGS = new Set(["-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode", "--json"]);
+function parseCurlCommand(cmd) {
+  const tokens = tokenizeCurl(cmd);
+  if (!tokens || !tokens.length) return { error: "Paste a curl command first." };
+  let i = tokens[0] === "curl" ? 1 : 0;
+  let method = null, url = "", headers = [], body = null;
+  const bare = [];
+  const takeValue = () => (i + 1 < tokens.length ? tokens[++i] : "");
+  while (i < tokens.length) {
+    let t = tokens[i];
+    let attached = null;
+    if (t.startsWith("--") && t.includes("=")) {
+      const eq = t.indexOf("=");
+      attached = t.slice(eq + 1);
+      t = t.slice(0, eq);
+    } else if (/^-[HXd][\s\S]+$/.test(t) && t.length > 2 && !t.startsWith("--")) {
+      attached = t.slice(2);
+      t = t.slice(0, 2);
+    }
+    const value = () => (attached !== null ? attached : takeValue());
+    if (t === "-X" || t === "--request") { method = value().toUpperCase(); }
+    else if (t === "--url") { url = value(); }
+    else if (t === "-H" || t === "--header") {
+      const h = value();
+      const c = h.indexOf(":");
+      if (c > 0) headers.push({ name: h.slice(0, c).trim(), value: h.slice(c + 1).trim() });
+    }
+    else if (t === "-A" || t === "--user-agent") { headers.push({ name: "User-Agent", value: value() }); }
+    else if (CURL_DATA_FLAGS.has(t)) {
+      const v = value();
+      if (t === "--json") {
+        headers.push({ name: "Content-Type", value: "application/json" });
+        headers.push({ name: "Accept", value: "application/json" });
+      }
+      body = v;
+    }
+    else if (t === "-u" || t === "--user") {
+      // Basic auth, kept in the form only, never saved. Copying the
+      // request back out leaves it out, like any secret header.
+      const v = value();
+      try { headers.push({ name: "Authorization", value: "Basic " + btoa(v) }); } catch (e) {}
+    }
+    else if (t.startsWith("-")) {
+      // Unknown flag: ignore it. Its value, if any, is a bare token, and
+      // only a token that looks like a URL can become the request URL.
+      if (attached !== null) { /* value was attached, nothing to skip */ }
+    }
+    else { bare.push(t); }
+    i++;
+  }
+  if (!url) {
+    const urlLike = bare.find((b) => /^https?:\/\//i.test(b) || b.startsWith("//"));
+    if (urlLike) url = urlLike;
+    else if (bare.length === 1) url = bare[0];
+    else return { error: "Could not find a URL in the pasted command." };
+  }
+  if (!method) method = body != null ? "POST" : "GET";
+  return { method, url, headers, body };
+}
+$("curl-import-btn").addEventListener("click", () => {
+  const parsed = parseCurlCommand($("curl-input").value);
+  const msg = $("curl-import-msg");
+  if (parsed.error) { msg.textContent = parsed.error; return; }
+  const methodSelect = $("method");
+  if (!Array.from(methodSelect.options).some((o) => o.value === parsed.method)) {
+    const opt = document.createElement("option");
+    opt.value = parsed.method;
+    opt.textContent = parsed.method;
+    methodSelect.appendChild(opt);
+  }
+  methodSelect.value = parsed.method;
+  $("url").value = parsed.url;
+  $("headers").value = parsed.headers.map((h) => `${h.name}: ${h.value}`).join("\n");
+  $("body").value = parsed.body || "";
+  // Open the headers box so the filled values are visible.
+  const advanced = document.querySelector(".advanced");
+  if (advanced) advanced.open = true;
+  msg.textContent = `Imported ${parsed.method} ${parsed.url}.`;
 });
 
 $("export-json").addEventListener("click", () => {
