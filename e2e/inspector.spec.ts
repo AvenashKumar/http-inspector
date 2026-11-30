@@ -410,6 +410,29 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator("#hook-status")).toContainText("Listening, 2 requests");
   });
 
+  test("webhook inbox uses one expiry format and shows content type and size once", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#mode-webhook").click();
+    await page.locator("#create-inbox").click();
+    await expect(page.locator("#inbox-url")).toContainText("/hook/");
+    await page.locator("#simulate-hook").click();
+    const item = page.locator(".hook-item").first();
+    await expect(item).toBeVisible();
+    // One expiry format: the status line and the inbox meta line both read
+    // "in Xh Ym", never "1d 0h" on one and "23h 59m" on the other.
+    await expect(page.locator("#hook-status")).toContainText(/expires in \d+h \d+m/);
+    await expect(page.locator("#inbox-meta")).toContainText(/expires in \d+h \d+m/);
+    await expect(page.locator("#inbox")).not.toContainText("1d ");
+    // The row header shows only the time; content type and size live only
+    // in the "From ..." summary line.
+    const meta = item.locator(".hook-meta");
+    await expect(meta).not.toContainText("application/json");
+    await expect(meta).not.toContainText("·");
+    const summary = item.locator(".hook-summary");
+    await expect(summary).toContainText("application/json");
+    await expect(summary).toContainText(/ \d+(\.\d+)? (B|KB)/);
+  });
+
   test("webhook request shows query table, pretty body, split headers, and redacted cookie", async ({ page }) => {
     await page.goto("/");
     await page.locator("#mode-webhook").click();

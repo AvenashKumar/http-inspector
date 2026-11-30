@@ -265,8 +265,9 @@ function setHookLive(text) {
   if (el) el.textContent = text;
 }
 
-// Relative time, for example "in 23h 58m" or "2h ago". Used by the status
-// line and, later, by the inbox list, so expiry is never a bare date.
+// Relative time, for example "in 23h 58m" or "2h ago". One format
+// everywhere (hours and minutes, never days), so the status line, the inbox
+// meta line, and the inbox list can never disagree about the same expiry.
 function fmtRelative(ms) {
   if (!ms) return "";
   const diff = ms - Date.now();
@@ -274,8 +275,7 @@ function fmtRelative(ms) {
   const mins = Math.floor(abs / 60000);
   const hours = Math.floor(mins / 60);
   let text;
-  if (hours >= 24) text = Math.floor(hours / 24) + "d " + (hours % 24) + "h";
-  else if (hours > 0) text = hours + "h " + (mins % 60) + "m";
+  if (hours > 0) text = hours + "h " + (mins % 60) + "m";
   else if (mins > 0) text = mins + "m";
   else text = "less than a minute";
   return diff >= 0 ? "in " + text : text + " ago";
@@ -498,7 +498,8 @@ function renderHookList(list) {
     let headers = [];
     try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
     // The path is the same on every row, so the summary shows what
-    // differs instead: method, kind, time, content type, and size.
+    // differs instead: sender IP, content type, and size. The row header
+    // shows only the time, so the content type and size appear once.
     const label = x.source === "simulate" ? "Test (from this page)" : "Real request";
     // The newest request auto-expands the first time it is seen, whether
     // that is on opening the inbox or when it arrives while watching.
@@ -517,7 +518,7 @@ function renderHookList(list) {
     const infra = headers.filter((h) => isInfraHeader(h.name));
     const headerLines = (rows) => rows.map((h) => `${h.name}: ${displayHeaderValue(h.name, h.value)}`).join("\n") || "No headers received.";
     const bodyText = x.body_text || "";
-    return `<details class="hook-item" data-id="${esc(x.id)}"${open ? " open" : ""}><summary><span class="method-badge ${esc(methodClass)}">${esc(x.method)}</span> <span class="hook-label">${esc(label)}</span>${isNew ? ` <span class="new-badge">New</span>` : ""} <span class="hook-meta">${new Date(x.received_at).toLocaleString()} · ${esc(contentType)} · ${size}</span></summary><p class="hook-summary">${esc(summaryLine)}</p>${hookQueryHtml(x)}<p class="muted">Sender headers</p><pre class="tab-body">${esc(headerLines(sender))}</pre>${infra.length ? `<details><summary>Infrastructure headers (${infra.length})</summary><pre class="tab-body">${esc(headerLines(infra))}</pre></details>` : ""}<p class="muted">Body</p><div class="body-tabs" role="group" aria-label="Body view"><button type="button" class="body-tab active" data-action="body-tab" data-body-tab="pretty">Pretty</button><button type="button" class="body-tab" data-action="body-tab" data-body-tab="raw">Raw</button></div><pre class="tab-body body-pretty">${esc(prettyBodyText(bodyText))}</pre><pre class="tab-body body-raw hidden">${esc(bodyText)}</pre><div class="hook-actions"><button type="button" data-action="copy-body">Copy body</button><button type="button" data-action="copy-curl">Copy as cURL</button><button type="button" data-action="delete-request">Delete request</button></div></details>`;
+    return `<details class="hook-item" data-id="${esc(x.id)}"${open ? " open" : ""}><summary><span class="method-badge ${esc(methodClass)}">${esc(x.method)}</span> <span class="hook-label">${esc(label)}</span>${isNew ? ` <span class="new-badge">New</span>` : ""} <span class="hook-meta">${new Date(x.received_at).toLocaleString()}</span></summary><p class="hook-summary">${esc(summaryLine)}</p>${hookQueryHtml(x)}<p class="muted">Sender headers</p><pre class="tab-body">${esc(headerLines(sender))}</pre>${infra.length ? `<details><summary>Infrastructure headers (${infra.length})</summary><pre class="tab-body">${esc(headerLines(infra))}</pre></details>` : ""}<p class="muted">Body</p><div class="body-tabs" role="group" aria-label="Body view"><button type="button" class="body-tab active" data-action="body-tab" data-body-tab="pretty">Pretty</button><button type="button" class="body-tab" data-action="body-tab" data-body-tab="raw">Raw</button></div><pre class="tab-body body-pretty">${esc(prettyBodyText(bodyText))}</pre><pre class="tab-body body-raw hidden">${esc(bodyText)}</pre><div class="hook-actions"><button type="button" data-action="copy-body">Copy body</button><button type="button" data-action="copy-curl">Copy as cURL</button><button type="button" data-action="delete-request">Delete request</button></div></details>`;
   }).join("") : (total ? "<p class='muted'>No requests with this method yet.</p>" : "<p class='muted'>No requests yet. Send one to the endpoint above.</p>");
   for (const x of list) hookSeenIds.add(x.id);
   hookListRendered = true;
