@@ -168,8 +168,49 @@ function headersToArray(h: Headers): { name: string; value: string }[] {
   return out;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+// Security headers on every HTTP response. The CSP is strict for scripts:
+// the one inline theme script is allowed by its SHA-256 hash, and there is
+// no unsafe-inline for scripts. Styles keep unsafe-inline because the
+// waterfall bars and media previews set widths through inline style
+// attributes. Images, media, and embedded previews may come from any https
+// origin because the tool previews the inspected site's own media. HSTS is
+// NOT set here: Cloudflare's edge already sends it (confirmed live:
+// max-age=15552000, includeSubDomains, preload), and a second copy would
+// duplicate the header.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'sha256-Bx91BCSPVG4lXxxNb9r5UlxxTJy2jfGvUtK9GcHcvd8='",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data: https:",
+  "media-src 'self' https:",
+  "object-src 'self' https:",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join("; ");
+const SECURITY_HEADERS: Record<string, string> = {
+  "content-security-policy": CSP,
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+  "x-content-type-options": "nosniff",
+};
+function withSecurityHeaders(response: Response): Response {
+  // A WebSocket upgrade (101) carries its socket on the Response; building
+  // a new Response would drop it, so it passes through unchanged.
+  if ((response as unknown as { webSocket?: WebSocket }).webSocket) return response;
+  // Asset responses have immutable headers, so merge into a fresh Headers
+  // object and build a new Response around the same body.
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+async function routeFetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -181,7 +222,9 @@ export default {
       if (request.headers.get("Upgrade") !== "websocket") {
         return json({ error: "Expected a WebSocket upgrade." }, 426);
       }
-      const hook = await env.DB.prepare("SELECT id FROM webhooks WHERE id = ?").bind(id).first();
+      const readLimited = limited(inboxReadLimiter, clientIp(request));
+      if (readLimited) return readLimited;
+      const hook = await getLiveInbox(env.DB, id);
       if (!hook) return json({ error: "Webhook inbox not found" }, 404);
       const stub = env.INBOX_DO.get(env.INBOX_DO.idFromName(id));
       return stub.fetch(new Request("http://do/ws", request));
@@ -198,6 +241,11 @@ export default {
 
     if (path === "/" || path === "/index.html") return env.ASSETS.fetch(request);
     return env.ASSETS.fetch(request);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    return withSecurityHeaders(await routeFetch(request, env));
   },
 
   async queue(batch: MessageBatch<WebhookQueueMessage>, env: Env): Promise<void> {
@@ -310,6 +358,88 @@ async function fetchTarget(target: URL, env: Env, init: RequestInit): Promise<Re
     return handleDemo(new Request(target.toString(), { method: init.method || "GET", headers: init.headers }), target);
   }
   return fetch(target.toString(), init);
+}
+
+// --- Shared rate limiting ---
+// One approach, reused by every limited endpoint: an in-memory sliding
+// window per key. It costs no D1 rows at all. It resets when the isolate
+// restarts and each isolate keeps its own counters, so it is a best-effort
+// brake on abuse, not a hard global quota.
+export function createRateLimiter(limit: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  return {
+    check(key: string, now = Date.now()): { allowed: boolean; retryAfterMs: number } {
+      const recent = (hits.get(key) || []).filter((t) => now - t < windowMs);
+      if (recent.length >= limit) {
+        return { allowed: false, retryAfterMs: windowMs - (now - recent[0]) };
+      }
+      recent.push(now);
+      hits.set(key, recent);
+      return { allowed: true, retryAfterMs: 0 };
+    },
+  };
+}
+
+export function clientIp(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip");
+  if (cf) return cf.trim();
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff) return xff.split(",")[0].trim();
+  return "unknown";
+}
+
+function limited(limiter: ReturnType<typeof createRateLimiter>, key: string): Response | null {
+  const rl = limiter.check(key);
+  if (rl.allowed) return null;
+  return new Response(JSON.stringify({ error: "Too many requests. Try again shortly." }), {
+    status: 429,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "retry-after": String(Math.max(1, Math.ceil(rl.retryAfterMs / 1000))),
+    },
+  });
+}
+
+// Per-endpoint limits. Creating inboxes is rare (10 a minute per IP);
+// posting to an inbox is keyed per IP and inbox (120 a minute); reading an
+// inbox is 60 a minute per IP, which covers the 3 second poll with room.
+const createInboxLimiter = createRateLimiter(10, 60_000);
+const hookPostLimiter = createRateLimiter(120, 60_000);
+const inboxReadLimiter = createRateLimiter(60, 60_000);
+
+// --- Webhook inbox hardening ---
+// Secret-bearing headers are redacted at storage time, so D1 never holds
+// them. The UI redacts them again on display, which covers rows stored
+// before this change.
+const SECRET_HEADERS = new Set(["authorization", "proxy-authorization", "x-api-key", "x-auth-token", "cookie", "set-cookie"]);
+export function redactSecretHeaders(headers: { name: string; value: string }[]): { name: string; value: string }[] {
+  return headers.map((h) => (SECRET_HEADERS.has(String(h.name || "").toLowerCase()) ? { name: h.name, value: "[redacted]" } : h));
+}
+
+function newInboxId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Returns the inbox only when it exists and has not expired. Unknown and
+// expired IDs are indistinguishable to callers: both come back null, so
+// every handler answers both the same way (404).
+async function getLiveInbox(db: D1Database, id: string) {
+  const row = await db.prepare("SELECT * FROM webhooks WHERE id = ?").bind(id).first();
+  if (!row) return null;
+  if (typeof row.expires_at === "number" && row.expires_at <= Date.now()) return null;
+  return row;
+}
+
+// Bodies over the cap are rejected with 413, not stored and not truncated.
+const HOOK_MAX_BODY = 256 * 1024;
+// At most 100 requests are kept per inbox; older ones are dropped.
+const HOOK_MAX_REQUESTS = 100;
+async function enforceInboxCap(db: D1Database, webhookId: string): Promise<void> {
+  await db.prepare(
+    "DELETE FROM webhook_requests WHERE webhook_id = ? AND id NOT IN (SELECT id FROM webhook_requests WHERE webhook_id = ? ORDER BY received_at DESC, id DESC LIMIT ?)"
+  ).bind(webhookId, webhookId, HOOK_MAX_REQUESTS).run();
 }
 
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
@@ -501,7 +631,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   // from other servers while the visitor's browser is closed.
 
   if (parts[1] === "webhooks" && parts.length === 2 && request.method === "POST") {
-    const id = crypto.randomUUID().slice(0, 8);
+    const createLimited = limited(createInboxLimiter, clientIp(request));
+    if (createLimited) return createLimited;
+    // 128-bit random id (32 hex chars). The old 8-char ids still resolve,
+    // because the lookup is by id string, so existing inboxes keep working
+    // until they expire.
+    const id = newInboxId();
     const now = Date.now();
     await env.DB.prepare("INSERT INTO webhooks (id, created_at, expires_at) VALUES (?, ?, ?)").bind(id, now, now + 24 * 60 * 60 * 1000).run();
     const base = env.BASE_URL.replace(/\/$/, "");
@@ -509,12 +644,18 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   }
 
   if (parts[1] === "webhooks" && parts.length === 3 && request.method === "GET") {
-    const hook = await env.DB.prepare("SELECT * FROM webhooks WHERE id = ?").bind(parts[2]).first();
+    const readLimited = limited(inboxReadLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const hook = await getLiveInbox(env.DB, parts[2]);
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     return json({ id: hook.id as string, createdAt: hook.created_at as number, expiresAt: hook.expires_at as number });
   }
 
   if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "requests" && request.method === "GET") {
+    const readLimited = limited(inboxReadLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const hook = await getLiveInbox(env.DB, parts[2]);
+    if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const rows = await env.DB.prepare("SELECT * FROM webhook_requests WHERE webhook_id = ? ORDER BY received_at DESC LIMIT 100").bind(parts[2]).all();
     return json({ requests: rows.results || [] });
   }
@@ -522,7 +663,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   // Delete every request in an inbox, for the Clear all button. The inbox
   // itself stays, so the endpoint keeps working.
   if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "requests" && request.method === "DELETE") {
-    const hook = await env.DB.prepare("SELECT id FROM webhooks WHERE id = ?").bind(parts[2]).first();
+    const readLimited = limited(inboxReadLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const hook = await getLiveInbox(env.DB, parts[2]);
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const result = await env.DB.prepare("DELETE FROM webhook_requests WHERE webhook_id = ?").bind(parts[2]).run();
     return json({ ok: true, deleted: result.meta.changes });
@@ -531,6 +674,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   // Delete one request. The id must belong to this inbox, so a request id
   // from another inbox cannot delete anything here.
   if (parts[1] === "webhooks" && parts.length === 5 && parts[3] === "requests" && request.method === "DELETE") {
+    const readLimited = limited(inboxReadLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const hook = await getLiveInbox(env.DB, parts[2]);
+    if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const row = await env.DB.prepare("SELECT id FROM webhook_requests WHERE id = ? AND webhook_id = ?").bind(parts[4], parts[2]).first();
     if (!row) return json({ error: "Webhook request not found" }, 404);
     await env.DB.prepare("DELETE FROM webhook_requests WHERE id = ?").bind(parts[4]).run();
@@ -539,13 +686,16 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
   if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "simulate" && request.method === "POST") {
     const webhookId = parts[2];
-    const hook = await env.DB.prepare("SELECT * FROM webhooks WHERE id = ?").bind(webhookId).first();
+    const readLimited = limited(inboxReadLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const hook = await getLiveInbox(env.DB, webhookId);
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const sample = JSON.stringify({ event: "test", message: "Hello from HTTP Inspector", at: new Date().toISOString() }, null, 2);
     const requestId = crypto.randomUUID();
     await env.DB.prepare(
       "INSERT INTO webhook_requests (id, webhook_id, method, path, query, headers_json, body_text, received_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(requestId, webhookId, "POST", `/hook/${webhookId}`, "", JSON.stringify([{ name: "content-type", value: "application/json" }]), sample, Date.now(), "simulate").run();
+    await enforceInboxCap(env.DB, webhookId);
     try {
       await env.WEBHOOK_QUEUE.send({ webhookId, requestId });
     } catch (e) {
@@ -558,14 +708,29 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 }
 
 async function handleHook(request: Request, env: Env, id: string): Promise<Response> {
-  const hook = await env.DB.prepare("SELECT * FROM webhooks WHERE id = ?").bind(id).first();
+  const postLimited = limited(hookPostLimiter, `${clientIp(request)}:${id}`);
+  if (postLimited) return postLimited;
+  const hook = await getLiveInbox(env.DB, id);
   if (!hook) return json({ error: "Webhook inbox not found" }, 404);
   const url = new URL(request.url);
-  const text = await request.text().catch(() => "");
+  // Reject oversized bodies with 413 instead of storing a truncated copy.
+  // The content-length check is a cheap early exit; the byte check after
+  // reading is the enforcement, in case the header lies or is missing.
+  const contentLength = Number(request.headers.get("content-length") || "0");
+  if (contentLength > HOOK_MAX_BODY) {
+    return json({ error: "Request body too large (max 256 KB)" }, 413);
+  }
+  const buf = await request.arrayBuffer().catch(() => null);
+  if (!buf) return json({ error: "Could not read request body" }, 400);
+  if (buf.byteLength > HOOK_MAX_BODY) {
+    return json({ error: "Request body too large (max 256 KB)" }, 413);
+  }
+  const text = new TextDecoder().decode(buf);
   const requestId = crypto.randomUUID();
   await env.DB.prepare(
     "INSERT INTO webhook_requests (id, webhook_id, method, path, query, headers_json, body_text, received_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(requestId, id, request.method, url.pathname, url.search, JSON.stringify(headersToArray(request.headers)), text.slice(0, MAX_BODY), Date.now(), "live").run();
+  ).bind(requestId, id, request.method, url.pathname, url.search, JSON.stringify(redactSecretHeaders(headersToArray(request.headers))), text, Date.now(), "live").run();
+  await enforceInboxCap(env.DB, id);
   // Claim check: the full message is already safe in D1, so the queue only
   // carries the ids. If the queue send fails, the webhook is still stored.
   try {
