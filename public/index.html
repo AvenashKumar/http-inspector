@@ -117,6 +117,7 @@
             <code id="inbox-url"></code>
             <p id="inbox-meta" class="muted"></p>
             <p class="muted">Anyone with this URL can read requests, do not send production secrets.</p>
+            <p class="muted">Limits: bodies over 256 KB are rejected (413) and not stored, at most 100 requests are kept per inbox (older ones are dropped), and headers and sender IP are kept for 24 hours.</p>
           </div>
           <button class="btn btn-primary btn-copy-large" type="button" id="copy-inbox">Copy endpoint</button>
           <span id="copy-inbox-msg" class="copy-msg"></span>

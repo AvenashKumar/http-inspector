@@ -13,6 +13,10 @@ routes = [
 [assets]
 directory = "./public"
 binding = "ASSETS"
+# The Worker must run first for every request, so the security headers in
+# src/index.ts are added to the static pages and scripts too. Without this,
+# existing assets are served directly and bypass the Worker entirely.
+run_worker_first = true
 
 [[d1_databases]]
 binding = "DB"

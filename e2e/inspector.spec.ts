@@ -156,7 +156,7 @@ test.describe("HTTP Inspector", () => {
     const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
     expect(created.status()).toBe(201);
     const inbox = await created.json();
-    expect(inbox.id).toMatch(/^[0-9a-f]{8}$/);
+    expect(inbox.id).toMatch(/^[0-9a-f]{32}$/);
     expect(inbox.endpoint).toContain(`/hook/${inbox.id}`);
     const empty = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
     expect((await empty.json()).requests).toEqual([]);
@@ -250,6 +250,87 @@ test.describe("HTTP Inspector", () => {
     expect(list).toEqual([]);
     const unknownInbox = await ctx.delete(`${baseURL}/api/webhooks/00000000/requests`);
     expect(unknownInbox.status()).toBe(404);
+    await ctx.dispose();
+  });
+
+  test("@api-new security headers are present on the homepage and the API", async () => {
+    const ctx = await api();
+    const home = await ctx.get(`${baseURL}/`);
+    expect(home.status()).toBe(200);
+    const csp = home.headers()["content-security-policy"] || "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("script-src 'self' 'sha256-");
+    expect(csp).not.toContain("unsafe-inline");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect((home.headers()["x-frame-options"] || "").toLowerCase()).toBe("deny");
+    expect(home.headers()["referrer-policy"]).toBe("no-referrer");
+    expect(home.headers()["permissions-policy"] || "").toContain("camera=()");
+    if (!baseURL.includes("localhost")) {
+      // HSTS comes from Cloudflare's edge, not the Worker, so it is only
+      // present on the live site.
+      expect(home.headers()["strict-transport-security"] || "").toContain("max-age=");
+    }
+    const health = await ctx.get(`${baseURL}/health`);
+    expect(health.status()).toBe(200);
+    expect((health.headers()["content-security-policy"] || "")).toContain("default-src 'self'");
+    await ctx.dispose();
+  });
+
+  test("@api-new secret headers are redacted at storage, other headers are kept", async () => {
+    const ctx = await api();
+    const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
+    const inbox = await created.json();
+    const posted = await ctx.post(`${baseURL}/hook/${inbox.id}`, {
+      data: { event: "ping" },
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer secret-token-123",
+        "x-api-key": "key-abc-123",
+        cookie: "session=abc123",
+        "x-e2e": "keep-me",
+      },
+    });
+    expect(posted.status()).toBe(200);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const requests = (await after.json()).requests;
+    expect(requests.length).toBe(1);
+    const stored = JSON.parse(requests[0].headers_json);
+    const byName = Object.fromEntries(stored.map((h: { name: string; value: string }) => [h.name.toLowerCase(), h.value]));
+    expect(byName.authorization).toBe("[redacted]");
+    expect(byName["x-api-key"]).toBe("[redacted]");
+    expect(byName.cookie).toBe("[redacted]");
+    expect(byName["x-e2e"]).toBe("keep-me");
+    await ctx.dispose();
+  });
+
+  test("@api-new a body over 256 KB is rejected with 413 and not stored", async () => {
+    const ctx = await api();
+    const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
+    const inbox = await created.json();
+    const big = "x".repeat(300 * 1024);
+    const posted = await ctx.post(`${baseURL}/hook/${inbox.id}`, {
+      data: big,
+      headers: { "content-type": "text/plain" },
+    });
+    expect(posted.status()).toBe(413);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    expect((await after.json()).requests).toEqual([]);
+    await ctx.dispose();
+  });
+
+  test("@api-new unknown inbox ids return 404 on every read and write endpoint", async () => {
+    const ctx = await api();
+    const unknown = "00000000000000000000000000000000";
+    const meta = await ctx.get(`${baseURL}/api/webhooks/${unknown}`);
+    expect(meta.status()).toBe(404);
+    const list = await ctx.get(`${baseURL}/api/webhooks/${unknown}/requests`);
+    expect(list.status()).toBe(404);
+    const sim = await ctx.post(`${baseURL}/api/webhooks/${unknown}/simulate`, { data: {} });
+    expect(sim.status()).toBe(404);
+    const hook = await ctx.post(`${baseURL}/hook/${unknown}`, { data: { hello: "world" } });
+    expect(hook.status()).toBe(404);
+    const cleared = await ctx.delete(`${baseURL}/api/webhooks/${unknown}/requests`);
+    expect(cleared.status()).toBe(404);
     await ctx.dispose();
   });
 

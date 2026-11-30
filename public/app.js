@@ -319,23 +319,28 @@ function senderIp(headers) {
 // Cookie values are never shown in full: a browser cookie, such as a
 // cf_clearance token, must not leak through the display. What is stored in
 // D1 is unchanged, only the display is redacted.
+// Secret-bearing headers are redacted in the display (the Worker also
+// redacts them at storage time, so D1 never holds them; this covers rows
+// stored before that change) and left out of Copy as cURL.
+const SECRET_HEADERS = new Set(["authorization", "proxy-authorization", "x-api-key", "x-auth-token", "cookie", "set-cookie"]);
+function isSecretHeader(name) { return SECRET_HEADERS.has(String(name || "").toLowerCase()); }
 function displayHeaderValue(name, value) {
-  return String(name || "").toLowerCase() === "cookie" ? "[redacted]" : value;
+  return isSecretHeader(name) ? "[redacted]" : value;
 }
 
 function prettyBodyText(text) {
   try { return JSON.stringify(JSON.parse(text), null, 2); } catch (e) { return text; }
 }
 
-// Rebuild a request as cURL from the stored row. The cookie header is left
-// out, like in the display, so copying a request never copies a cookie.
+// Rebuild a request as cURL from the stored row. Secret-bearing headers
+// are left out, like in the display, so copying a request never copies one.
 function hookCurl(x, endpoint) {
   const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
   let cmd = `curl -X ${x.method || "GET"} ${q(endpoint + (x.query || ""))}`;
   let headers = [];
   try { headers = JSON.parse(x.headers_json || "[]"); } catch (e) { headers = []; }
   for (const h of headers) {
-    if (String(h.name || "").toLowerCase() === "cookie") continue;
+    if (isSecretHeader(h.name)) continue;
     cmd += ` -H ${q(h.name + ": " + h.value)}`;
   }
   if (x.body_text) cmd += ` --data ${q(x.body_text)}`;
@@ -448,6 +453,15 @@ async function refreshHooks() {
   hookPollBusy = true;
   try {
     const r = await fetch(`/api/webhooks/${inboxId}/requests`);
+    // A 404 means the inbox is gone (unknown or expired); stop polling and
+    // the live socket instead of asking every 3 seconds forever.
+    if (!r.ok) {
+      stopHookPolling();
+      disconnectHookSocket();
+      const el = $("hook-status");
+      if (el) el.textContent = "This inbox is gone (not found or expired). Create a new one to keep testing.";
+      return;
+    }
     const d = await r.json();
     const list = d.requests || [];
     hookRequestCount = list.length;
