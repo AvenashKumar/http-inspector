@@ -132,3 +132,14 @@ code{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddi
 .curl-import-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
 .share-panel{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .share-panel h3{width:100%;color:var(--ink);margin:0 0 4px}
+.compare-panel{margin-top:16px;border-top:1px solid var(--border);padding-top:16px}
+.compare-panel h3{color:var(--ink);margin:0 0 4px}
+.compare-selects{display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin:12px 0}
+.compare-selects label{font-weight:700;color:var(--ink)}
+.compare-selects select{border:1px solid var(--border);border-radius:8px;padding:8px;background:var(--card);color:var(--ink);max-width:340px}
+.diff-changed td,.diff-changed th{background:rgba(245,158,11,.18);font-weight:700}
+.compare-headers{font-size:13px}
+#tab-dns h4{color:#fff;margin:14px 0 4px}
+.dns-list{margin:4px 0 8px;padding-left:20px}
+.body-meta{color:#94A3B8;font-size:13px}
+.truncated-note{color:#FBBF24;font-weight:700}

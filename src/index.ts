@@ -437,12 +437,19 @@ async function handleDemo(request: Request, url: URL): Promise<Response> {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300"><rect width="600" height="300" fill="#0B1526"/><rect x="40" y="40" width="520" height="220" rx="16" fill="#4F46E5"/><text x="300" y="165" font-family="sans-serif" font-size="42" font-weight="bold" fill="#ffffff" text-anchor="middle">HTTP Inspector demo</text></svg>`;
     return new Response(svg, { headers: { "content-type": "image/svg+xml" } });
   }
+  if (name === "big") {
+    // A response over the 200 KB body cap, so the Body tab shows the
+    // truncated marker. The filler is plain text, so the size is exact.
+    const chunk = "x".repeat(1024);
+    const body = JSON.stringify({ demo: "big", message: "A response over the 200 KB body cap, so the Body tab shows the truncated marker.", filler: Array.from({ length: 205 }, () => chunk) });
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  }
   if (name === "redirect") {
     const n = Math.min(5, Math.max(0, Number(parts[2] || "0")));
     if (n <= 0) return json({ demo: "redirect", status: 200, message: "End of the demo redirect chain." });
     return new Response(null, { status: 302, headers: { location: `/demo/redirect/${n - 1}` } });
   }
-  return json({ error: "Unknown demo. Try /demo/200, /demo/redirect/3, /demo/404, /demo/cookies, /demo/headers, /demo/slow, or /demo/image." }, 404);
+  return json({ error: "Unknown demo. Try /demo/200, /demo/redirect/3, /demo/404, /demo/cookies, /demo/headers, /demo/slow, /demo/big, or /demo/image." }, 404);
 }
 
 async function fetchTarget(target: URL, env: Env, init: RequestInit): Promise<Response> {
@@ -625,33 +632,67 @@ const DNS_CACHE_TTL_MS = 60_000;
 const dnsCache = new Map<string, { ips: string[]; at: number }>();
 export function clearDnsCache(): void { dnsCache.clear(); }
 
+// One DNS-over-HTTPS question, JSON form. A missing answer, a failed
+// lookup, or a timeout all come back as an empty list, never a throw, so
+// callers decide what an empty answer means.
+async function dohQuery(host: string, type: string, answerType: number, fetchFn: typeof fetch = fetch): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DOH_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(`${DOH_URL}?name=${encodeURIComponent(host)}&type=${type}`, {
+      headers: { accept: "application/dns-json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as any;
+    const answers = Array.isArray(data?.Answer) ? data.Answer : [];
+    return answers
+      .filter((a: any) => a?.type === answerType && typeof a?.data === "string")
+      .map((a: any) => a.data as string);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function resolveHostIPs(host: string, fetchFn: typeof fetch = fetch): Promise<string[]> {
   const cached = dnsCache.get(host);
   if (cached && Date.now() - cached.at < DNS_CACHE_TTL_MS) return cached.ips;
-  const query = async (type: string, answerType: number): Promise<string[]> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DOH_TIMEOUT_MS);
-    try {
-      const res = await fetchFn(`${DOH_URL}?name=${encodeURIComponent(host)}&type=${type}`, {
-        headers: { accept: "application/dns-json" },
-        signal: controller.signal,
-      });
-      if (!res.ok) return [];
-      const data = (await res.json()) as any;
-      const answers = Array.isArray(data?.Answer) ? data.Answer : [];
-      return answers
-        .filter((a: any) => a?.type === answerType && typeof a?.data === "string")
-        .map((a: any) => a.data as string);
-    } catch {
-      return [];
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  const [a, aaaa] = await Promise.all([query("A", 1), query("AAAA", 28)]);
+  const [a, aaaa] = await Promise.all([dohQuery(host, "A", 1, fetchFn), dohQuery(host, "AAAA", 28, fetchFn)]);
   const ips = [...a, ...aaaa];
   dnsCache.set(host, { ips, at: Date.now() });
   return ips;
+}
+
+// The full record set for the DNS tab: A, AAAA, CNAME, MX, and TXT, asked
+// in parallel from the same DNS-over-HTTPS endpoint as resolveHostIPs.
+// MX answers come back as "preference exchange" (for example "10
+// mail.example.com.") and TXT answers keep their quotes, exactly as the
+// DNS server returns them. Cached for 60 seconds, like the IP lookup.
+export interface DnsRecords {
+  a: string[];
+  aaaa: string[];
+  cname: string[];
+  mx: string[];
+  txt: string[];
+}
+const dnsRecordsCache = new Map<string, { records: DnsRecords; at: number }>();
+export function clearDnsRecordsCache(): void { dnsRecordsCache.clear(); }
+
+export async function resolveDnsRecords(host: string, fetchFn: typeof fetch = fetch): Promise<DnsRecords> {
+  const cached = dnsRecordsCache.get(host);
+  if (cached && Date.now() - cached.at < DNS_CACHE_TTL_MS) return cached.records;
+  const [a, aaaa, cname, mx, txt] = await Promise.all([
+    dohQuery(host, "A", 1, fetchFn),
+    dohQuery(host, "AAAA", 28, fetchFn),
+    dohQuery(host, "CNAME", 5, fetchFn),
+    dohQuery(host, "MX", 15, fetchFn),
+    dohQuery(host, "TXT", 16, fetchFn),
+  ]);
+  const records = { a, aaaa, cname, mx, txt };
+  dnsRecordsCache.set(host, { records, at: Date.now() });
+  return records;
 }
 
 // Returns an error message when the URL must not be fetched, or null when
@@ -771,6 +812,29 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     return json({
       host, source: "crt.sh", ...cert, expired, daysLeft,
       note: "From Certificate Transparency logs: the latest certificate issued for this host. The live server may serve a different certificate.",
+    });
+  }
+
+  if (parts[1] === "dns" && request.method === "GET") {
+    const readLimited = limited(inspectRateLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const host = (url.searchParams.get("host") || "").trim().toLowerCase();
+    if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || isPrivateHost(host)) {
+      return json({ error: "Enter a valid public domain name" }, 400);
+    }
+    let records: DnsRecords;
+    try {
+      records = await resolveDnsRecords(host);
+    } catch (e: any) {
+      return json({ host, error: `DNS lookup failed: ${e?.message || "unknown error"}` });
+    }
+    const totalFound = records.a.length + records.aaaa.length + records.cname.length + records.mx.length + records.txt.length;
+    if (totalFound === 0) {
+      return json({ host, records, totalFound: 0, error: "No DNS records found for this host. Check the spelling, or the domain may not exist." }, 404);
+    }
+    return json({
+      host, records, totalFound,
+      note: "From Cloudflare DNS-over-HTTPS (cloudflare-dns.com): A, AAAA, CNAME, MX, and TXT records for this host.",
     });
   }
 
@@ -944,7 +1008,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const totalMs = Date.now() - started;
     if (!response) {
       const row = { id, method, url: target.toString(), finalUrl: current.toString(), status: null, statusText: null, createdAt: started, totalMs, ttfbMs, sizeBytes: 0, contentType: null, mediaType: "text" as const, previewUrl: target.toString(), headers: [], body: "", redirects, error };
-      return json({ ...row, timing: { totalMs, ttfbMs, downloadMs: 0, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." }, tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." } });
+      return json({ ...row, timing: { totalMs, ttfbMs, downloadMs: 0, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." }, tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." }, transport: { compression: null, httpVersion: null, httpVersionNote: "Workers fetch does not expose the HTTP version of the response." } });
     }
 
     const { buf, capped } = await readCappedBody(response);
@@ -977,12 +1041,18 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const contentLength = Number(response.headers.get("content-length") || "0");
     const sizeBytes = contentLength > 0 ? contentLength : buf.byteLength;
 
+    // The compression the server reported, from the content-encoding
+    // header. Workers fetch does not expose the HTTP version, so that is
+    // always null, with a note saying so instead of a guessed value.
+    const contentEncoding = response.headers.get("content-encoding");
+
     return json({
       id, method, url: target.toString(), finalUrl: current.toString(), status: response.status, statusText: response.statusText,
       createdAt: started, totalMs, ttfbMs, sizeBytes,
       contentType, mediaType, previewUrl: target.toString(), headers, body: bodyText, truncated, redirects, cookies,
       timing: { totalMs, ttfbMs, downloadMs, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." },
       tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." },
+      transport: { compression: contentEncoding, httpVersion: null, httpVersionNote: "Workers fetch does not expose the HTTP version of the response." },
       verdict: response.status >= 200 && response.status < 300 ? "OK. The URL responded successfully." : response.status >= 300 && response.status < 400 ? "Redirect. Follow the location header to reach the final URL." : response.status >= 400 && response.status < 500 ? "Client error. Check the URL, method, headers, and auth." : "Server error. The target server returned an error status.",
     });
   }

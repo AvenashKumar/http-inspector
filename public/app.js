@@ -97,6 +97,7 @@ function loadHistory() {
     $("url").value = b.dataset.url; $("method").value = b.dataset.method;
     $("inspect-form").requestSubmit();
   }));
+  renderCompareSelectors();
 }
 $("clear-history").addEventListener("click", () => { try { localStorage.removeItem(HISTORY_KEY); } catch (e) {} loadHistory(); });
 
@@ -163,6 +164,156 @@ async function loadSubdomains(url) {
   } catch (err) {
     el.innerHTML = `<p>Subdomain lookup failed: ${esc(err.message)}</p>`;
   }
+}
+
+// --- DNS tab: A, AAAA, CNAME, MX, and TXT from DNS-over-HTTPS ---
+// A host with no records at all is an error from the API, and the tab says
+// so in plain words instead of showing a blank list.
+const DNS_RECORD_TYPES = [["a", "A"], ["aaaa", "AAAA"], ["cname", "CNAME"], ["mx", "MX"], ["txt", "TXT"]];
+
+async function loadDns(url) {
+  const el = $("tab-dns");
+  let host = "";
+  try { host = new URL(url).hostname; } catch (e) { el.textContent = "Could not determine the domain for this URL."; return; }
+  el.innerHTML = `<p class="muted">Looking up DNS records for ${esc(host)}...</p>`;
+  try {
+    const r = await fetch(`/api/dns?host=${encodeURIComponent(host)}`);
+    const d = await r.json();
+    if (!r.ok || d.error) {
+      el.innerHTML = `<p>${esc(d.error || "DNS lookup failed.")}</p><p class="muted">No DNS records are shown because the lookup did not return any. Check the spelling of the domain, or the domain may not exist.</p>`;
+      return;
+    }
+    const records = d.records || {};
+    const sections = DNS_RECORD_TYPES.map(([key, label]) => {
+      const list = records[key] || [];
+      return `<h4>${label} (${list.length})</h4>` + (list.length ? `<ul class="dns-list">` + list.map((v) => `<li>${esc(v)}</li>`).join("") + `</ul>` : `<p class="muted">No ${label} records.</p>`);
+    }).join("");
+    el.innerHTML = `<p><strong>${esc(d.totalFound)} DNS record${d.totalFound === 1 ? "" : "s"}</strong> for ${esc(d.host)}.</p>` + sections + `<p class="muted">${esc(d.note || "")}</p>`;
+  } catch (err) {
+    el.innerHTML = `<p>DNS lookup failed: ${esc(err.message)}</p>`;
+  }
+}
+
+// --- Compare: diff two inspections from history ---
+// History lives in this browser only, so the diff is client side. Status,
+// final URL, timing, size, content type, redirects, and body are compared
+// row by row, and headers are listed as only-in-A, only-in-B, or changed.
+function compareLabel(x) {
+  return `${x.status != null ? x.status : "error"} ${x.method || ""} ${x.url || ""} , ${x.createdAt ? new Date(x.createdAt).toLocaleString() : ""}`;
+}
+
+function renderCompareSelectors() {
+  const aSel = $("compare-a"), bSel = $("compare-b");
+  if (!aSel || !bSel) return;
+  const list = readHistory();
+  // Only a choice the visitor made by hand is kept across re-renders.
+  // Otherwise A defaults to the newest entry and B to the one before it,
+  // so the two slots never start on the same entry.
+  const keepA = compareAChosen ? aSel.value : "";
+  const keepB = compareBChosen ? bSel.value : "";
+  const options = list.map((x) => `<option value="${esc(x.id)}">${esc(compareLabel(x))}</option>`).join("");
+  aSel.innerHTML = options;
+  bSel.innerHTML = options;
+  if (keepA && list.some((x) => x.id === keepA)) aSel.value = keepA;
+  else if (list.length) aSel.selectedIndex = 0;
+  if (keepB && list.some((x) => x.id === keepB)) bSel.value = keepB;
+  else if (list.length > 1) bSel.selectedIndex = 1;
+  else if (list.length) bSel.selectedIndex = 0;
+  const hint = $("compare-hint");
+  if (hint) hint.textContent = list.length < 2 ? "Inspect at least two URLs to compare them." : "";
+}
+
+function headerMap(headers) {
+  const map = new Map();
+  for (const h of headers || []) {
+    const key = String(h.name || "").toLowerCase();
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(String(h.value ?? ""));
+  }
+  return map;
+}
+
+function diffInspections(a, b) {
+  const rows = [];
+  const row = (label, va, vb) => rows.push({ label, a: String(va ?? ""), b: String(vb ?? ""), changed: String(va ?? "") !== String(vb ?? "") });
+  row("Status", a.status != null ? `${a.status} ${a.statusText || ""}`.trim() : "error", b.status != null ? `${b.status} ${b.statusText || ""}`.trim() : "error");
+  row("Final URL", a.finalUrl || a.url || "", b.finalUrl || b.url || "");
+  row("Time to first byte", fmtMs(a.ttfbMs), fmtMs(b.ttfbMs));
+  row("Total", fmtMs(a.totalMs), fmtMs(b.totalMs));
+  row("Size", fmtBytes(a.sizeBytes), fmtBytes(b.sizeBytes));
+  row("Content type", a.contentType || "n/a", b.contentType || "n/a");
+  row("Redirects", String((a.redirects || []).length), String((b.redirects || []).length));
+  const bodyA = a.body || "", bodyB = b.body || "";
+  row("Body", bodyA === bodyB ? `Identical, ${fmtBytes(bodyA.length)}` : `Different, A ${fmtBytes(bodyA.length)}, B ${fmtBytes(bodyB.length)}`, bodyA === bodyB ? `Identical, ${fmtBytes(bodyB.length)}` : `Different, A ${fmtBytes(bodyA.length)}, B ${fmtBytes(bodyB.length)}`);
+  return rows;
+}
+
+function headerDiff(a, b) {
+  const ma = headerMap(a.headers), mb = headerMap(b.headers);
+  const changes = [];
+  for (const name of [...new Set([...ma.keys(), ...mb.keys()])].sort()) {
+    const va = ma.get(name), vb = mb.get(name);
+    if (!va) changes.push(`Only in B: ${name}: ${vb.join(", ")}`);
+    else if (!vb) changes.push(`Only in A: ${name}: ${va.join(", ")}`);
+    else if (va.join("\n") !== vb.join("\n")) changes.push(`Changed: ${name}: "${va.join(", ")}" -> "${vb.join(", ")}"`);
+  }
+  return changes;
+}
+
+function renderCompare() {
+  const el = $("compare-result");
+  const list = readHistory();
+  const a = list.find((x) => x.id === $("compare-a").value);
+  const b = list.find((x) => x.id === $("compare-b").value);
+  if (!a || !b) { el.innerHTML = `<p class="muted">Pick two inspections to compare.</p>`; return; }
+  if (a.id === b.id) { el.innerHTML = `<p class="muted">Pick two different inspections, A and B are the same entry.</p>`; return; }
+  const rows = diffInspections(a, b);
+  const changes = headerDiff(a, b);
+  const changedCount = rows.filter((r) => r.changed).length + changes.length;
+  el.innerHTML = `<p><strong>${changedCount} difference${changedCount === 1 ? "" : "s"}</strong> between A and B.</p>` +
+    `<table class="hook-query compare-table"><thead><tr><th></th><th>A: ${esc(compareLabel(a))}</th><th>B: ${esc(compareLabel(b))}</th></tr></thead><tbody>` +
+    rows.map((r) => `<tr class="${r.changed ? "diff-changed" : ""}"><th>${esc(r.label)}</th><td>${esc(r.a)}</td><td>${esc(r.b)}</td></tr>`).join("") +
+    `</tbody></table>` +
+    (changes.length ? `<p class="muted">Headers</p><ul class="compare-headers">` + changes.map((c) => `<li>${esc(c)}</li>`).join("") + `</ul>` : `<p class="muted">Headers are identical.</p>`);
+}
+let compareAChosen = false;
+let compareBChosen = false;
+$("compare-a").addEventListener("change", () => { compareAChosen = true; });
+$("compare-b").addEventListener("change", () => { compareBChosen = true; });
+$("compare-btn").addEventListener("click", renderCompare);
+
+// --- Body tab: JSON viewer, truncated marker, compression, HTTP version ---
+// The JSON view pretty prints a JSON body, with a Raw toggle for the exact
+// text. The truncated marker shows when the API capped the body at 200 KB.
+// Compression comes from the content-encoding header when the server sent
+// one; the HTTP version is never guessed, Workers fetch does not expose it.
+function isJsonContentType(contentType) {
+  const ct = String(contentType || "").split(";")[0].trim().toLowerCase();
+  return ct === "application/json" || ct.endsWith("+json");
+}
+
+function renderBody(r) {
+  const el = $("tab-body");
+  const encoding = (r.transport && r.transport.compression) || headerValue(r.headers, "content-encoding") || "";
+  const transportLine = `<p class="body-meta">Compression: ${esc(encoding ? encoding + " (content-encoding header)" : "none reported, Workers fetch may decompress responses automatically")} · HTTP version: not exposed by Workers fetch.</p>`;
+  const truncatedNote = r.truncated ? `<p class="truncated-note">Body truncated: showing the first 200 KB of the response.</p>` : "";
+  if (r.mediaType === "text" && isJsonContentType(r.contentType)) {
+    let pretty = null;
+    try { pretty = JSON.stringify(JSON.parse(r.body || ""), null, 2); } catch (e) { pretty = null; }
+    if (pretty !== null) {
+      el.innerHTML = transportLine + truncatedNote +
+        `<div class="body-tabs" role="group" aria-label="Body view"><button type="button" class="body-tab active" data-json-tab="pretty">Pretty</button><button type="button" class="body-tab" data-json-tab="raw">Raw</button></div>` +
+        `<pre class="tab-body body-json-pretty">${esc(pretty)}</pre><pre class="tab-body body-json-raw hidden">${esc(r.body || "")}</pre>`;
+      el.querySelectorAll("[data-json-tab]").forEach((btn) => btn.addEventListener("click", () => {
+        const tab = btn.dataset.jsonTab;
+        el.querySelectorAll("[data-json-tab]").forEach((x) => x.classList.toggle("active", x === btn));
+        el.querySelector(".body-json-pretty").classList.toggle("hidden", tab !== "pretty");
+        el.querySelector(".body-json-raw").classList.toggle("hidden", tab !== "raw");
+      }));
+      return;
+    }
+  }
+  el.innerHTML = transportLine + truncatedNote + mediaPreviewHtml(r);
 }
 
 // --- Headers tab: groups, search, security check, long values ---
@@ -389,10 +540,11 @@ function showResult(r) {
   // toggle under the waterfall.
   $("waterfall").innerHTML = bar("TTFB", t.ttfbMs) + bar("Download", t.downloadMs) + bar("Total", t.totalMs);
   renderHeaders(r.headers || [], "");
-  $("tab-body").innerHTML = mediaPreviewHtml(r);
+  renderBody(r);
   // The certificate belongs to the URL actually connected to, which is the
-  // final URL after redirects, not the requested one.
+  // final URL after redirects, not the requested one. Same for DNS.
   loadCert(r.finalUrl || r.url);
+  loadDns(r.finalUrl || r.url);
   $("tab-redirects").textContent = (r.redirects && r.redirects.length) ? r.redirects.map((x) => `${x.status} -> ${x.location} (${x.ms} ms)`).join("\n") : "No redirects followed.";
   renderCookies(r.cookies);
   // Shareable link: the address bar now reflects this inspection, so the
@@ -404,6 +556,15 @@ function showResult(r) {
     history.replaceState(null, "", "/?" + params.toString() + (location.hash || ""));
   } catch (e) {}
 }
+
+// Ctrl/Cmd+Enter inspects from anywhere in the form, so a URL can be
+// checked without reaching for the Inspect button.
+$("inspect-form").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    $("inspect-form").requestSubmit();
+  }
+});
 
 $("inspect-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -436,7 +597,7 @@ document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () 
   document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
   t.classList.add("active");
   const name = t.dataset.tab;
-  ["headers", "body", "tls", "redirects", "cookies", "subdomains"].forEach((n) => $("tab-" + n).classList.toggle("hidden", n !== name));
+  ["headers", "body", "tls", "redirects", "cookies", "subdomains", "dns"].forEach((n) => $("tab-" + n).classList.toggle("hidden", n !== name));
 }));
 
 $("copy-curl").addEventListener("click", async () => {
