@@ -417,6 +417,14 @@ async function handleDemo(request: Request, url: URL): Promise<Response> {
   if (name === "404") {
     return json({ demo: "not-found", status: 404, message: "This is a demo 404 response from the HTTP Inspector itself." }, 404);
   }
+  if (name === "cookies") {
+    // One well-flagged cookie and one with no flags at all, so the Cookies
+    // tab has both a pass and a warning to show.
+    const headers = new Headers({ "content-type": "application/json" });
+    headers.append("set-cookie", "demo=ok; Path=/; HttpOnly; Secure; SameSite=Lax");
+    headers.append("set-cookie", "tracking=abc; Path=/");
+    return new Response(JSON.stringify({ demo: "cookies", message: "This demo sets two cookies, one with all flags and one with none." }), { headers });
+  }
   if (name === "headers") {
     return json({ demo: "headers", method: request.method, url: url.toString(), headers: headersToArray(request.headers) });
   }
@@ -434,7 +442,7 @@ async function handleDemo(request: Request, url: URL): Promise<Response> {
     if (n <= 0) return json({ demo: "redirect", status: 200, message: "End of the demo redirect chain." });
     return new Response(null, { status: 302, headers: { location: `/demo/redirect/${n - 1}` } });
   }
-  return json({ error: "Unknown demo. Try /demo/200, /demo/redirect/3, /demo/404, /demo/headers, /demo/slow, or /demo/image." }, 404);
+  return json({ error: "Unknown demo. Try /demo/200, /demo/redirect/3, /demo/404, /demo/cookies, /demo/headers, /demo/slow, or /demo/image." }, 404);
 }
 
 async function fetchTarget(target: URL, env: Env, init: RequestInit): Promise<Response> {
@@ -943,7 +951,15 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const headers = headersToArray(response.headers);
     const contentType = response.headers.get("content-type");
     const mediaType = mediaTypeFor(contentType);
-    const cookies = headers.filter((h) => h.name.toLowerCase() === "set-cookie").map((h) => h.value);
+    // getSetCookie keeps each Set-Cookie separate. A plain header iteration
+    // can combine them into one comma separated value, which would merge
+    // two cookies into one row in the Cookies tab. The bundled
+    // workers-types Headers has no getSetCookie, so it is read through a
+    // cast and falls back to the header list when it is missing.
+    const headersWithCookies = response.headers as Headers & { getSetCookie?: () => string[] };
+    const cookies = typeof headersWithCookies.getSetCookie === "function"
+      ? headersWithCookies.getSetCookie()
+      : headers.filter((h) => h.name.toLowerCase() === "set-cookie").map((h) => h.value);
     const downloadMs = Math.max(0, totalMs - (ttfbMs || 0));
     // Binary bodies (images, audio, video, PDFs, archives) are never decoded
     // to text, so the UI never shows garbled bytes. The frontend renders a

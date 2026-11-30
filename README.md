@@ -6,15 +6,18 @@ Check status, headers, timing, and redirects for any URL, from the server side, 
 
 - Inspect any http or https URL with GET, HEAD, POST, PUT, PATCH, DELETE, or OPTIONS
 - Real status, headers, body, size, total time, and time to first byte, measured by the Worker
+- Plain-language status explanations for 3xx, 4xx, and 5xx, saying what the status means and what to check next (401 vs 403, 502 means the upstream failed)
 - Redirect chain, up to 5 redirects, with status and location for each hop; a banner above the result shows the redirect count and the final URL
 - Headers grouped into Security, Caching, Cookies, CORS, and Other, with a search box, a pass/fail check for the six main security headers, Content-Security-Policy split into one directive per line, and very long values collapsed
 - TLS tab shows the certificate issuer, validity dates, and expiry from Certificate Transparency logs (`GET /api/cert?host=...`)
 - Shareable inspection links: the address bar updates to `?url=...&method=...` after an inspection, and opening such a link runs it again
-- Cookies from set-cookie headers, and copy as cURL
+- Cookies tab parses each set-cookie into a table with HttpOnly, Secure, and SameSite checks, and warns when a flag is missing
+- Subdomains tab has a filter box, a count, Copy all, and Export, with the note that only names with certificates appear
 - Recent inspection history, stored only in the visitor's browser localStorage (last 50)
 - Webhook inbox with a temporary endpoint, live capture, and a simulate button
-- Built-in demo pages for the try-examples, hosted by the Worker itself so they never depend on a third party site: /demo/200, /demo/redirect/3, /demo/404, /demo/headers, /demo/slow?ms=2000, /demo/image. A Worker cannot fetch its own custom domain, so when an inspection targets one of these demo pages the Worker answers it in process instead of fetching it over the network; the response is the same one the demo route would return.
-- Share and reproduce panel: copy as cURL, and Export JSON downloads the full inspection result
+- Built-in demo pages for the try-examples, hosted by the Worker itself so they never depend on a third party site: /demo/200, /demo/redirect/3, /demo/404, /demo/cookies, /demo/headers, /demo/slow?ms=2000, /demo/image. A Worker cannot fetch its own custom domain, so when an inspection targets one of these demo pages the Worker answers it in process instead of fetching it over the network; the response is the same one the demo route would return.
+- Share and reproduce panel: copy as cURL, copy as fetch, copy as Python, and Export JSON downloads the full inspection result. All three copy formats leave secret-bearing headers out
+- Import from cURL: paste a curl command and it fills the method, headers, and body. The pasted command is not saved anywhere
 - Light and dark mode, with a toggle that remembers your choice
 
 ## Honest limits

@@ -845,4 +845,103 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator(".hook-item").first()).toBeVisible();
     await expect(page.locator(".hook-item").first()).toContainText("POST");
   });
+
+  test("@api-new demo cookies returns two separate set-cookie values", async () => {
+    const ctx = await api();
+    const res = await inspect(ctx, { method: "GET", url: `${baseURL}/demo/cookies`, followRedirects: true, timeoutMs: 10000 });
+    expect(res.status(), await res.text()).toBe(200);
+    const data = await res.json();
+    expect(data.status).toBe(200);
+    expect(data.cookies).toHaveLength(2);
+    expect(data.cookies.join("\n")).toContain("demo=ok");
+    expect(data.cookies.join("\n")).toContain("tracking=abc");
+    await ctx.dispose();
+  });
+
+  test("status explanation shows for a 404 and hides for a 200", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill(`${baseURL}/demo/404`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("404", { timeout: 20000 });
+    const explain = page.locator("#r-status-explain");
+    await expect(explain).toBeVisible();
+    await expect(explain).toContainText("Not found: nothing lives at this URL.");
+    await page.locator("#url").fill(`${baseURL}/demo/200`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await expect(explain).toBeHidden();
+  });
+
+  test("cookies tab parses set-cookie flags and warns on missing ones", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill(`${baseURL}/demo/cookies`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='cookies']").click();
+    const tab = page.locator("#tab-cookies");
+    await expect(tab).toContainText("Warning: tracking is missing HttpOnly, Secure, SameSite.");
+    await expect(tab.locator("thead")).toContainText("HttpOnly");
+    const demoRow = tab.locator("tr", { hasText: "demo" });
+    await expect(demoRow).toContainText("Yes");
+    await expect(demoRow).toContainText("Lax");
+    await expect(tab.locator("tr", { hasText: "tracking" })).toContainText("Missing");
+    await expect(tab).toContainText("HttpOnly keeps JavaScript from reading the cookie");
+  });
+
+  test("subdomains tab filters, copies all, and exports", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='subdomains']").click();
+    const tab = page.locator("#tab-subdomains");
+    await expect(tab.locator("#subdomain-filter")).toBeVisible({ timeout: 30000 });
+    await expect(tab.locator("#subdomain-copy-all")).toBeVisible();
+    await expect(tab.locator("#subdomain-export")).toBeVisible();
+    await expect(tab).toContainText("only subdomains with a TLS certificate appear");
+    await expect(tab).toContainText("www.example.com", { timeout: 30000 });
+    await tab.locator("#subdomain-filter").fill("www");
+    await expect(tab).toContainText("www.example.com");
+    await tab.locator("#subdomain-filter").fill("zzz-no-such-subdomain");
+    await expect(tab).toContainText("No subdomains match");
+    await tab.locator("#subdomain-filter").fill("");
+    await tab.locator("#subdomain-copy-all").click();
+    await expect(tab.locator("#subdomain-copy-msg")).toHaveText(/Copied \d+ subdomains\./);
+    const download = page.waitForEvent("download");
+    await tab.locator("#subdomain-export").click();
+    const dl = await download;
+    expect(dl.suggestedFilename()).toBe("subdomains-example.com.txt");
+  });
+
+  test("import from cURL fills method, headers, and body", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#curl-input").fill(`curl -X POST 'https://example.com/api' -H 'Content-Type: application/json' -H 'X-Test: yes' --data '{"a":1}'`);
+    await page.locator("#curl-import-btn").click();
+    await expect(page.locator("#method")).toHaveValue("POST");
+    await expect(page.locator("#url")).toHaveValue("https://example.com/api");
+    await expect(page.locator("#headers")).toHaveValue("Content-Type: application/json\nX-Test: yes");
+    await expect(page.locator("#body")).toHaveValue('{"a":1}');
+    await expect(page.locator("#curl-import-msg")).toContainText("Imported POST https://example.com/api.");
+    // No -X, but with data, curl defaults to POST.
+    await page.locator("#curl-input").fill("curl https://example.com/submit -d 'x=1'");
+    await page.locator("#curl-import-btn").click();
+    await expect(page.locator("#method")).toHaveValue("POST");
+    await expect(page.locator("#url")).toHaveValue("https://example.com/submit");
+    await expect(page.locator("#body")).toHaveValue("x=1");
+    // A paste with no URL at all reports the problem instead of guessing.
+    await page.locator("#curl-input").fill("not a curl command at all");
+    await page.locator("#curl-import-btn").click();
+    await expect(page.locator("#curl-import-msg")).toContainText("Could not find a URL");
+  });
+
+  test("copy as fetch and copy as Python show the snippet", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator("#copy-fetch").click();
+    await expect(page.locator("#copy-msg")).toHaveText(/Copied as fetch\.|fetch\("https:\/\/example\.com"/);
+    await page.locator("#copy-python").click();
+    await expect(page.locator("#copy-msg")).toHaveText(/Copied as Python\.|import requests/);
+  });
 });
