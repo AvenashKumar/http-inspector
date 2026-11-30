@@ -934,6 +934,123 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator("#curl-import-msg")).toContainText("Could not find a URL");
   });
 
+  test("@api-new dns lookup returns A, AAAA, CNAME, MX, and TXT records", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/api/dns?host=example.com`);
+    expect(res.status(), await res.text()).toBe(200);
+    const data = await res.json();
+    expect(data.host).toBe("example.com");
+    expect(Array.isArray(data.records.a)).toBe(true);
+    expect(data.records.a.length).toBeGreaterThan(0);
+    for (const ip of data.records.a) expect(ip).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    expect(Array.isArray(data.records.aaaa)).toBe(true);
+    expect(Array.isArray(data.records.cname)).toBe(true);
+    expect(Array.isArray(data.records.mx)).toBe(true);
+    expect(Array.isArray(data.records.txt)).toBe(true);
+    expect(data.totalFound).toBeGreaterThan(0);
+    expect(typeof data.note).toBe("string");
+    const bad = await ctx.get(`${baseURL}/api/dns?host=not-a-domain`);
+    expect(bad.status()).toBe(400);
+    const local = await ctx.get(`${baseURL}/api/dns?host=localhost`);
+    expect(local.status()).toBe(400);
+    const missing = await ctx.get(`${baseURL}/api/dns`);
+    expect(missing.status()).toBe(400);
+    await ctx.dispose();
+  });
+
+  test("@api-new dns lookup of an unresolvable host says so instead of returning empty records", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/api/dns?host=this-host-does-not-exist-xyz.example.com`);
+    expect(res.status()).toBe(404);
+    const data = await res.json();
+    expect(data.error).toMatch(/No DNS records found/);
+    await ctx.dispose();
+  });
+
+  test("@api-new inspect reports compression and no HTTP version", async () => {
+    const ctx = await api();
+    const res = await inspect(ctx, { method: "GET", url: `${baseURL}/demo/200`, followRedirects: true, timeoutMs: 10000 });
+    expect(res.status()).toBe(200);
+    const data = await res.json();
+    expect(data.transport).toBeDefined();
+    expect(data.transport.httpVersion).toBeNull();
+    expect(data.transport.httpVersionNote).toMatch(/does not expose the HTTP version/);
+    await ctx.dispose();
+  });
+
+  test("@api-new demo big returns a body over the 200 KB cap", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/demo/big`);
+    expect(res.status()).toBe(200);
+    const text = await res.text();
+    expect(text.length).toBeGreaterThan(200 * 1024);
+    await ctx.dispose();
+  });
+
+  test("DNS tab shows A records after inspect", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='dns']").click();
+    const tab = page.locator("#tab-dns");
+    await expect(tab).toContainText("DNS records", { timeout: 30000 });
+    await expect(tab).toContainText("Cloudflare DNS-over-HTTPS");
+    await expect(tab).toContainText(/A \(\d+\)/);
+  });
+
+  test("compare diffs two inspections from history and highlights what changed", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill(`${baseURL}/demo/200`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator("#url").fill(`${baseURL}/demo/404`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("404", { timeout: 20000 });
+    await expect(page.locator("#compare-a option")).toHaveCount(2);
+    await expect(page.locator("#compare-b option")).toHaveCount(2);
+    await page.locator("#compare-btn").click();
+    const result = page.locator("#compare-result");
+    await expect(result).toContainText("difference");
+    expect(await result.locator(".diff-changed").count()).toBeGreaterThan(0);
+    await expect(result).toContainText("200");
+    await expect(result).toContainText("404");
+  });
+
+  test("JSON body shows a pretty viewer with a Raw toggle", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill(`${baseURL}/demo/200`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='body']").click();
+    const tab = page.locator("#tab-body");
+    await expect(tab.locator(".body-json-pretty")).toContainText('"demo": "ok"');
+    await tab.locator('[data-json-tab="raw"]').click();
+    await expect(tab.locator(".body-json-raw")).toBeVisible();
+    await expect(tab.locator(".body-json-pretty")).toBeHidden();
+    await tab.locator('[data-json-tab="pretty"]').click();
+    await expect(tab.locator(".body-json-pretty")).toBeVisible();
+  });
+
+  test("truncated marker and transport line show in the Body tab", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill(`${baseURL}/demo/big`);
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='body']").click();
+    const tab = page.locator("#tab-body");
+    await expect(tab).toContainText("Body truncated: showing the first 200 KB of the response.");
+    await expect(tab).toContainText("HTTP version: not exposed by Workers fetch.");
+    await expect(tab).toContainText("Compression:");
+  });
+
+  test("Ctrl+Enter inspects from the URL field", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill(`${baseURL}/demo/200`);
+    await page.locator("#url").press("Control+Enter");
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+  });
+
   test("copy as fetch and copy as Python show the snippet", async ({ page }) => {
     await page.goto("/");
     await page.locator("#url").fill("https://example.com");
