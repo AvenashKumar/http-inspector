@@ -69,6 +69,7 @@
       </form>
 
       <div id="result" class="result hidden">
+        <p id="r-redirect-banner" class="redirect-banner hidden"></p>
         <div class="scoreboard">
           <div class="stat"><span>Status</span><strong id="r-status">, </strong><small id="r-status-text"></small></div>
           <div class="stat"><span>Time to first byte</span><strong id="r-ttfb">, </strong></div>
@@ -78,7 +79,7 @@
         </div>
         <p id="r-verdict" class="verdict"></p>
         <div class="waterfall" id="waterfall"></div>
-        <p class="timing-note">DNS, TCP, and TLS timing are not exposed by Workers fetch, so they are shown as not available, not simulated. Total, time to first byte, and download are real.</p>
+        <details class="timing-note"><summary>Why are DNS, TCP, and TLS not shown?</summary><p>Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated. Total, time to first byte, and download are real.</p></details>
         <div class="tabs">
           <button type="button" class="tab active" data-tab="headers">Headers</button>
           <button type="button" class="tab" data-tab="body">Body</button>

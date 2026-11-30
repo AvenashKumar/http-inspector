@@ -100,6 +100,52 @@ test.describe("HTTP Inspector", () => {
     await ctx.dispose();
   });
 
+  test("@api-new inspect returns the final URL after redirects", async () => {
+    const ctx = await api();
+    const chain = await inspect(ctx, { method: "GET", url: `${baseURL}/demo/redirect/3`, followRedirects: true, timeoutMs: 15000 });
+    expect(chain.status()).toBe(200);
+    const data = await chain.json();
+    expect(data.redirects.length).toBe(3);
+    expect(data.finalUrl).toContain("/demo/redirect/0");
+    expect(data.finalUrl).not.toBe(data.url);
+    const plain = await inspect(ctx, { method: "GET", url: `${baseURL}/demo/200`, followRedirects: true, timeoutMs: 10000 });
+    const plainData = await plain.json();
+    expect(plainData.finalUrl).toBe(plainData.url);
+    await ctx.dispose();
+  });
+
+  test("@api-new cert lookup returns issuer and validity for example.com", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/api/cert?host=example.com`);
+    expect(res.status(), await res.text()).toBe(200);
+    const data = await res.json();
+    expect(data.host).toBe("example.com");
+    expect(data.source).toBe("crt.sh");
+    expect(typeof data.issuer).toBe("string");
+    expect(data.issuer.length).toBeGreaterThan(0);
+    expect(Date.parse(data.notBefore)).not.toBeNaN();
+    expect(Date.parse(data.notAfter)).not.toBeNaN();
+    expect(typeof data.daysLeft).toBe("number");
+    expect(data.expired).toBe(false);
+    expect(typeof data.note).toBe("string");
+    const bad = await ctx.get(`${baseURL}/api/cert?host=not-a-domain`);
+    expect(bad.status()).toBe(400);
+    const local = await ctx.get(`${baseURL}/api/cert?host=localhost`);
+    expect(local.status()).toBe(400);
+    await ctx.dispose();
+  });
+
+  test("@api-new cert lookup reports an expired certificate", async () => {
+    const ctx = await api();
+    const res = await ctx.get(`${baseURL}/api/cert?host=expired.badssl.com`);
+    expect(res.status(), await res.text()).toBe(200);
+    const data = await res.json();
+    expect(data.host).toBe("expired.badssl.com");
+    expect(data.expired).toBe(true);
+    expect(data.daysLeft).toBeLessThanOrEqual(0);
+    await ctx.dispose();
+  });
+
   test("@api POST returns the target's real status, not a canned one", async () => {
     const ctx = await api();
     const res = await inspect(ctx, { method: "POST", url: "https://example.com", followRedirects: true, timeoutMs: 10000 });
@@ -454,6 +500,102 @@ test.describe("HTTP Inspector", () => {
     await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
     await page.locator(".tab[data-tab='redirects']").click();
     await expect(page.locator("#tab-redirects")).toContainText("/demo/redirect/2");
+  });
+
+  test("redirect banner shows the final URL without opening the Redirects tab", async ({ page }) => {
+    await page.goto("/");
+    await page.locator('button[data-url$="/demo/redirect/3"]').click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    const banner = page.locator("#r-redirect-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Redirected 3x");
+    await expect(banner).toContainText("/demo/redirect/0");
+    await expect(banner).toContainText("(302)");
+  });
+
+  test("headers tab groups, searches, and checks security headers", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://github.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    const headersTab = page.locator("#tab-headers");
+    await expect(headersTab.locator("#header-search")).toBeVisible();
+    await expect(headersTab).toContainText("Security headers");
+    for (const name of ["HSTS", "CSP", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy"]) {
+      const row = headersTab.locator(".security-check-row", { hasText: name });
+      await expect(row).toContainText(/Pass|Fail/);
+    }
+    // github.com sends HSTS, CSP, X-Frame-Options, and X-Content-Type-Options.
+    for (const name of ["HSTS", "CSP", "X-Frame-Options", "X-Content-Type-Options"]) {
+      await expect(headersTab.locator(".security-check-row", { hasText: name })).toContainText("Pass");
+    }
+    await expect(headersTab).toContainText("Security (");
+    await expect(headersTab).toContainText("Caching (");
+    await expect(headersTab).toContainText("Content-Security-Policy");
+    // The CSP is parsed into one directive per line, and a long directive
+    // collapses behind a Show full toggle.
+    await expect(headersTab.locator(".csp-directive").first()).toBeVisible();
+    await expect(headersTab.locator(".header-long").first()).toBeVisible();
+    await headersTab.locator("#header-search").fill("cache-control");
+    await expect(headersTab).toContainText("cache-control");
+    await expect(headersTab).not.toContainText("content-security-policy");
+    await expect(headersTab).toContainText("Security headers");
+    await headersTab.locator("#header-search").fill("zzz-no-such-header");
+    await expect(headersTab).toContainText("No headers match");
+  });
+
+  test("inspection updates the address bar and a shared link auto-runs", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await expect(page).toHaveURL(/\/\?url=https%3A%2F%2Fexample\.com&method=GET/);
+    await page.goto("/?url=https%3A%2F%2Fexample.com&method=GET");
+    await expect(page.locator("#url")).toHaveValue("https://example.com");
+    await expect(page.locator("#method")).toHaveValue("GET");
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+  });
+
+  test("TLS tab shows certificate issuer and expiry from Certificate Transparency", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    await page.locator(".tab[data-tab='tls']").click();
+    await expect(page.locator("#tab-tls")).toContainText("Issuer", { timeout: 30000 });
+    await expect(page.locator("#tab-tls")).toContainText("Valid until");
+    await expect(page.locator("#tab-tls")).toContainText("Valid, expires in");
+    await expect(page.locator("#tab-tls")).toContainText("Certificate Transparency");
+  });
+
+  test("TLS tab flags an expired certificate", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://expired.badssl.com/");
+    await page.locator("#inspect-btn").click();
+    // The fetch itself fails on the expired certificate, so the status is
+    // an error, but the TLS tab still looks the certificate up.
+    await expect(page.locator("#r-status")).toHaveText("error", { timeout: 30000 });
+    await page.locator(".tab[data-tab='tls']").click();
+    await expect(page.locator("#tab-tls")).toContainText("Expired", { timeout: 30000 });
+  });
+
+  test("timing shows only real bars with the Workers limit behind an info toggle", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#url").fill("https://example.com");
+    await page.locator("#inspect-btn").click();
+    await expect(page.locator("#r-status")).toHaveText("200", { timeout: 20000 });
+    const waterfall = page.locator("#waterfall");
+    await expect(waterfall).toContainText("TTFB");
+    await expect(waterfall).toContainText("Download");
+    await expect(waterfall).toContainText("Total");
+    await expect(waterfall).not.toContainText("DNS");
+    await expect(waterfall).not.toContainText("TLS");
+    const note = page.locator(".timing-note");
+    await expect(note.locator("summary")).toContainText("Why are DNS, TCP, and TLS not shown?");
+    await expect(note.locator("p")).toBeHidden();
+    await note.locator("summary").click();
+    await expect(note.locator("p")).toBeVisible();
+    await expect(note.locator("p")).toContainText("not exposed by Workers fetch");
   });
 
   test("recent inspections are expandable", async ({ page }) => {

@@ -128,6 +128,113 @@ async function loadSubdomains(url) {
   }
 }
 
+// --- Headers tab: groups, search, security check, long values ---
+// One line per header group, so the security, caching, cookie, and CORS
+// headers are easy to find instead of one long alphabetical list.
+const SECURITY_HEADERS_CHECK = [
+  { name: "strict-transport-security", label: "HSTS", why: "Tells browsers to only use HTTPS for this site, blocking downgrade attacks." },
+  { name: "content-security-policy", label: "CSP", why: "Limits what the page can load and run, blocking injected scripts." },
+  { name: "x-frame-options", label: "X-Frame-Options", why: "Stops other sites embedding this page in a frame, blocking clickjacking." },
+  { name: "x-content-type-options", label: "X-Content-Type-Options", why: "Stops browsers guessing a content type, blocking MIME sniffing attacks." },
+  { name: "referrer-policy", label: "Referrer-Policy", why: "Limits what the browser sends in the Referer header, protecting visitor privacy." },
+  { name: "permissions-policy", label: "Permissions-Policy", why: "Switches off browser features the page does not need, like the camera and microphone." },
+];
+
+function headerGroupName(name) {
+  const n = String(name || "").toLowerCase();
+  if (["strict-transport-security", "content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy", "permissions-policy", "cross-origin-embedder-policy", "cross-origin-opener-policy", "cross-origin-resource-policy", "x-xss-protection", "expect-ct", "x-permitted-cross-domain-policies"].includes(n)) return "Security";
+  if (["cache-control", "expires", "etag", "last-modified", "age", "vary", "pragma", "date"].includes(n)) return "Caching";
+  if (n === "set-cookie" || n === "cookie") return "Cookies";
+  if (n.startsWith("access-control-")) return "CORS";
+  return "Other";
+}
+const HEADER_GROUP_ORDER = ["Security", "Caching", "Cookies", "CORS", "Other"];
+
+// A Content-Security-Policy is one long line on the wire (github.com sends
+// about 6 KB of it), so it is split into one directive per line. Any other
+// value over 200 characters collapses behind a Show full toggle.
+function formatHeaderValue(name, value) {
+  const v = String(value ?? "");
+  if (String(name || "").toLowerCase() === "content-security-policy") {
+    const directives = v.split(";").map((d) => d.trim()).filter(Boolean);
+    return directives.map((d) => {
+      if (d.length > 200) {
+        return `<details class="header-long"><summary><span class="csp-directive">${esc(d.slice(0, 200))}... Show full directive (${d.length} characters)</span></summary><span class="csp-directive">${esc(d)}</span></details>`;
+      }
+      return `<span class="csp-directive">${esc(d)}</span>`;
+    }).join("");
+  }
+  if (v.length > 200) {
+    return `<details class="header-long"><summary>${esc(v.slice(0, 200))}... Show full value (${v.length} characters)</summary>${esc(v)}</details>`;
+  }
+  return esc(v);
+}
+
+function renderHeaders(headers, query, keepFocus) {
+  const el = $("tab-headers");
+  const q = (query || "").toLowerCase();
+  const list = (headers || []).filter((h) => !q || h.name.toLowerCase().includes(q) || String(h.value).toLowerCase().includes(q));
+  const check = SECURITY_HEADERS_CHECK.map((c) => {
+    const found = (headers || []).find((h) => h.name.toLowerCase() === c.name);
+    return { ...c, present: !!found };
+  });
+  const groups = {};
+  for (const h of list) {
+    const g = headerGroupName(h.name);
+    (groups[g] = groups[g] || []).push(h);
+  }
+  const groupHtml = HEADER_GROUP_ORDER.filter((g) => groups[g] && groups[g].length).map((g) => {
+    const rows = groups[g].map((h) => `<div class="header-row"><span class="header-name">${esc(h.name)}</span><span class="header-value">${formatHeaderValue(h.name, h.value)}</span></div>`).join("");
+    return `<details class="header-group" open><summary>${esc(g)} (${groups[g].length})</summary>${rows}</details>`;
+  }).join("");
+  el.innerHTML = `<input id="header-search" class="header-search" type="search" placeholder="Search headers..." value="${esc(query || "")}" aria-label="Search headers">` +
+    `<div class="security-check"><h4>Security headers</h4>` + check.map((c) => `<div class="security-check-row"><span>${esc(c.label)}</span><span class="${c.present ? "badge-pass" : "badge-fail"}">${c.present ? "Pass" : "Fail"}</span><span class="why">${esc(c.why)}</span></div>`).join("") + `</div>` +
+    (groupHtml || `<p class="muted">No headers match "${esc(query || "")}".</p>`);
+  const input = $("header-search");
+  input.addEventListener("input", () => renderHeaders(headers, input.value, true));
+  if (keepFocus) {
+    input.focus();
+    try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) {}
+  }
+}
+
+// --- TLS tab: certificate from Certificate Transparency ---
+// Workers fetch does not expose the TLS version or cipher, so the tab shows
+// the latest certificate issued for the host instead: issuer, validity
+// dates, and expiry, from the same crt.sh data as the subdomain lookup.
+async function loadCert(url) {
+  const el = $("tab-tls");
+  let host = "";
+  let proto = "";
+  try { const u = new URL(url); host = u.hostname; proto = u.protocol; } catch (e) { el.textContent = "Could not determine the host for this URL."; return; }
+  if (proto !== "https:") {
+    el.textContent = "No TLS: this URL uses plain HTTP, so there is no certificate.";
+    return;
+  }
+  el.innerHTML = `<p class="muted">Looking up the certificate for ${esc(host)}...</p>`;
+  try {
+    const r = await fetch(`/api/cert?host=${encodeURIComponent(host)}`);
+    const d = await r.json();
+    if (!r.ok) {
+      el.innerHTML = `<p>${esc(d.error || "Certificate lookup failed.")}</p><p class="muted">Workers fetch does not expose the TLS version or cipher for the outgoing connection.</p>`;
+      return;
+    }
+    const status = d.expired
+      ? `<span class="cert-expired">Expired</span>`
+      : `<span class="cert-valid">Valid, expires in ${d.daysLeft} day${d.daysLeft === 1 ? "" : "s"}</span>`;
+    el.innerHTML = `<table class="cert-table"><tbody>` +
+      `<tr><th>Host</th><td>${esc(d.host)}</td></tr>` +
+      `<tr><th>Issuer</th><td>${esc(d.issuer || "Unknown")}</td></tr>` +
+      `<tr><th>Common name</th><td>${esc(d.commonName || "")}</td></tr>` +
+      `<tr><th>Valid from</th><td>${esc(new Date(d.notBefore).toLocaleString())}</td></tr>` +
+      `<tr><th>Valid until</th><td>${esc(new Date(d.notAfter).toLocaleString())}</td></tr>` +
+      `<tr><th>Status</th><td>${status}</td></tr>` +
+      `</tbody></table><p class="muted">${esc(d.note || "")}</p>`;
+  } catch (err) {
+    el.innerHTML = `<p>Certificate lookup failed: ${esc(err.message)}</p><p class="muted">Workers fetch does not expose the TLS version or cipher for the outgoing connection.</p>`;
+  }
+}
+
 function showResult(r) {
   lastResult = r;
   $("result").classList.remove("hidden");
@@ -139,15 +246,40 @@ function showResult(r) {
   $("r-size").textContent = fmtBytes(r.sizeBytes);
   $("r-type").textContent = r.contentType || "n/a";
   $("r-verdict").textContent = r.verdict || (r.error ? r.error : "");
+  // The banner sits above the scoreboard, so a redirect is visible without
+  // opening the Redirects tab.
+  const banner = $("r-redirect-banner");
+  const redirects = r.redirects || [];
+  if (redirects.length) {
+    const finalUrl = r.finalUrl || r.url || "";
+    const last = redirects[redirects.length - 1];
+    banner.textContent = `Redirected ${redirects.length}x -> ${finalUrl} (${last.status})`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
   const t = r.timing || {};
   const max = Math.max(t.totalMs || 1, 1);
   const bar = (label, ms) => `<div class="bar-row"><span>${label}</span><div class="bar-track"><div class="bar-fill ${ms == null ? "na" : ""}" style="width:${ms == null ? 100 : Math.max(2, (ms / max) * 100)}%"></div></div><span>${fmtMs(ms)}</span></div>`;
-  $("waterfall").innerHTML = bar("DNS", null) + bar("TCP", null) + bar("TLS", null) + bar("TTFB", t.ttfbMs) + bar("Download", t.downloadMs) + bar("Total", t.totalMs);
-  $("tab-headers").textContent = (r.headers || []).map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers returned.";
+  // Only real bars: DNS, TCP, and TLS timing are not exposed by Workers
+  // fetch, so they are not drawn at all. The reason lives behind the info
+  // toggle under the waterfall.
+  $("waterfall").innerHTML = bar("TTFB", t.ttfbMs) + bar("Download", t.downloadMs) + bar("Total", t.totalMs);
+  renderHeaders(r.headers || [], "");
   $("tab-body").innerHTML = mediaPreviewHtml(r);
-  $("tab-tls").textContent = r.tls ? r.tls.note : "TLS details are not available from the Worker.";
+  // The certificate belongs to the URL actually connected to, which is the
+  // final URL after redirects, not the requested one.
+  loadCert(r.finalUrl || r.url);
   $("tab-redirects").textContent = (r.redirects && r.redirects.length) ? r.redirects.map((x) => `${x.status} -> ${x.location} (${x.ms} ms)`).join("\n") : "No redirects followed.";
   $("tab-cookies").textContent = (r.cookies && r.cookies.length) ? r.cookies.join("\n") : "No set-cookie headers.";
+  // Shareable link: the address bar now reflects this inspection, so the
+  // same URL can be pasted to someone else and it runs again on open.
+  try {
+    const params = new URLSearchParams();
+    params.set("url", lastRequest ? lastRequest.url : r.url);
+    params.set("method", lastRequest ? lastRequest.method : (r.method || "GET"));
+    history.replaceState(null, "", "/?" + params.toString() + (location.hash || ""));
+  } catch (e) {}
 }
 
 $("inspect-form").addEventListener("submit", async (e) => {
@@ -676,5 +808,17 @@ if (inboxParam) {
   if (new URLSearchParams(location.search).get("inbox")) {
     try { history.replaceState(null, "", `/#inbox=${encodeURIComponent(inboxIdFromInput(inboxParam))}`); } catch (e) {}
   }
+}
+// A shared inspection link (?url=...&method=...) fills the form and runs
+// it on open. It is skipped when an inbox link is also present, so the
+// inbox tab wins and the two do not fight over the visible pane.
+const shareParams = new URLSearchParams(location.search);
+const sharedUrl = shareParams.get("url");
+if (sharedUrl && !inboxParam) {
+  const sharedMethod = (shareParams.get("method") || "GET").toUpperCase();
+  const methodSelect = $("method");
+  if (Array.from(methodSelect.options).some((o) => o.value === sharedMethod)) methodSelect.value = sharedMethod;
+  $("url").value = sharedUrl;
+  $("inspect-form").requestSubmit();
 }
 
