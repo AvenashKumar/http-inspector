@@ -40,23 +40,42 @@ function parseHeaders(text) {
 }
 function fmtMs(v) { return v == null ? "n/a" : v + " ms"; }
 function fmtBytes(v) { return v == null ? "n/a" : v < 1024 ? v + " B" : (v / 1024).toFixed(1) + " KB"; }
-function esc(s) { return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+// Escapes for both text content and quoted attributes. The quote escaping
+// matters: fetched URLs and subdomain names are placed inside src, href,
+// and data-url attributes, so a " in one of them must not break out of the
+// attribute and inject markup.
+function esc(s) { return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
 
 const HISTORY_KEY = "http-inspector-history";
 const INBOXES_KEY = "http-inspector-inboxes";
 function readHistory() {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch (e) { return []; }
 }
+// History stores a sanitized copy: secret-bearing response headers are
+// redacted and cookies are dropped, so a session token from the target is
+// never saved in plain text. The response body is kept, since it is the
+// content the visitor chose to inspect.
+function sanitizeResult(result) {
+  if (!result || typeof result !== "object") return result;
+  const copy = { ...result };
+  if (Array.isArray(copy.headers)) {
+    copy.headers = copy.headers.map((h) => ({ name: h.name, value: isSecretHeader(h.name) ? "[redacted]" : h.value }));
+  }
+  copy.cookies = [];
+  return copy;
+}
+
 function saveHistory(result) {
   try {
-    const list = readHistory().filter((x) => x.id !== result.id);
-    list.unshift(result);
+    const stored = sanitizeResult(result);
+    const list = readHistory().filter((x) => x.id !== stored.id);
+    list.unshift(stored);
     localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, 50)));
   } catch (e) {}
 }
 function mediaPreviewHtml(r) {
   const url = esc(r.previewUrl || r.url || "");
-  const links = `<p><a href="${url}" target="_blank" rel="noopener">Open original</a> , <a href="${url}" download>Download</a></p>`;
+  const links = `<p><a href="${url}" target="_blank" rel="noopener noreferrer">Open original</a> , <a href="${url}" download>Download</a></p>`;
   if (r.mediaType === "image") return `<img src="${url}" alt="Preview of ${url}" style="max-width:100%;height:auto;border-radius:8px">` + links;
   if (r.mediaType === "audio") return `<audio controls src="${url}" style="width:100%"></audio>` + links;
   if (r.mediaType === "video") return `<video controls src="${url}" style="max-width:100%"></video>` + links;
@@ -168,14 +187,16 @@ document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () 
 $("copy-curl").addEventListener("click", async () => {
   if (!lastRequest || !lastResult) return;
   let cmd = `curl -X ${lastRequest.method} '${lastRequest.url}'`;
-  (lastRequest.headers || []).forEach((h) => { cmd += ` -H '${h.name}: ${h.value}'`; });
+  // Secret-bearing request headers are left out, so copying a request never
+  // copies an auth token or cookie.
+  (lastRequest.headers || []).forEach((h) => { if (!isSecretHeader(h.name)) cmd += ` -H '${h.name}: ${h.value}'`; });
   if (lastRequest.body) cmd += ` --data '${lastRequest.body}'`;
   try { await navigator.clipboard.writeText(cmd); $("copy-msg").textContent = "Copied."; } catch (e) { $("copy-msg").textContent = cmd; }
 });
 
 $("export-json").addEventListener("click", () => {
   if (!lastResult) return;
-  const blob = new Blob([JSON.stringify(lastResult, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify(sanitizeResult(lastResult), null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = `http-inspector-${lastResult.status || "result"}.json`;
@@ -630,7 +651,10 @@ $("copy-snippet").addEventListener("click", async () => {
 });
 $("copy-inbox-link").addEventListener("click", async () => {
   if (!inboxId) return;
-  try { await navigator.clipboard.writeText(`${location.origin}/?inbox=${inboxId}`); } catch (e) {}
+  // The id goes in the fragment, not the query string: the fragment is
+  // never sent to the server, so it never lands in server logs, and it is
+  // stripped from the Referer.
+  try { await navigator.clipboard.writeText(`${location.origin}/#inbox=${inboxId}`); } catch (e) {}
 });
 $("simulate-hook").addEventListener("click", async () => {
   if (!inboxId) return;
@@ -642,6 +666,15 @@ $("refresh-hook").addEventListener("click", refreshHooks);
 initTheme();
 loadHistory();
 loadInboxList();
-const inboxParam = new URLSearchParams(location.search).get("inbox");
-if (inboxParam) openInbox(inboxParam);
+// The reopen id is read from the fragment first, and from the query string
+// as a fallback for links shared before the fragment form existed. A query
+// link is rewritten to the fragment form on load, so the id does not linger
+// in the query string or in history.
+const inboxParam = new URLSearchParams(location.hash.slice(1)).get("inbox") || new URLSearchParams(location.search).get("inbox");
+if (inboxParam) {
+  openInbox(inboxParam);
+  if (new URLSearchParams(location.search).get("inbox")) {
+    try { history.replaceState(null, "", `/#inbox=${encodeURIComponent(inboxIdFromInput(inboxParam))}`); } catch (e) {}
+  }
+}
 

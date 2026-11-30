@@ -15,22 +15,14 @@ interface WebhookQueueMessage {
 
 const MAX_BODY = 200 * 1024;
 const MAX_REDIRECTS = 5;
+// The outgoing fetcher identifies itself, so abuse can be traced.
+const USER_AGENT = "HTTP-Inspector/1.0 (+https://http.avenash-kumar.com)";
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
-}
-
-function isPrivateHost(host: string): boolean {
-  const h = host.toLowerCase();
-  if (h === "localhost" || h === "[::1]" || h === "0.0.0.0") return true;
-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
-  const m = h.match(/^172\.(\d+)\./);
-  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
-  if (h.endsWith(".local") || h.endsWith(".internal")) return true;
-  return false;
 }
 
 // Subdomains come from Certificate Transparency logs, the public record of
@@ -104,7 +96,7 @@ export async function fetchCrtShNames(host: string): Promise<string[]> {
     try {
       const res = await fetch(`https://crt.sh/?q=%25.${encodeURIComponent(host)}&output=json`, {
         signal: controller.signal,
-        headers: { "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
+        headers: { "user-agent": USER_AGENT },
       });
       if (res.ok) {
         const text = await res.text();
@@ -135,7 +127,7 @@ export async function fetchCertSpotterNames(host: string): Promise<string[]> {
   try {
     const res = await fetch(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(host)}&include_subdomains=true&expand=dns_names`, {
       signal: controller.signal,
-      headers: { "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
+      headers: { "user-agent": USER_AGENT },
     });
     if (!res.ok) throw new Error(`Cert Spotter failed with status ${res.status}`);
     const text = await res.text();
@@ -406,6 +398,185 @@ function limited(limiter: ReturnType<typeof createRateLimiter>, key: string): Re
 const createInboxLimiter = createRateLimiter(10, 60_000);
 const hookPostLimiter = createRateLimiter(120, 60_000);
 const inboxReadLimiter = createRateLimiter(60, 60_000);
+const inspectRateLimiter = createRateLimiter(60, 60_000);
+// Writes (POST, PUT, PATCH, DELETE with a body) get a stricter limit than
+// plain GETs, since they can change state on the target.
+const inspectWriteLimiter = createRateLimiter(20, 60_000);
+
+// --- SSRF protection ---
+// The inspector fetches whatever URL the visitor asks for, so it must never
+// fetch an internal target. Three layers:
+//   1. The hostname itself is checked against private ranges (isPrivateHost).
+//   2. The hostname is resolved via DNS-over-HTTPS and every returned IP is
+//      checked (checkTargetPublic), so a public-looking name that resolves
+//      to a private address is blocked too.
+//   3. Every redirect hop is checked the same way before it is followed.
+// Plus a per-IP rate limit on the fetch endpoints, held in memory (no D1
+// cost). Honest limit: the DNS check and the Worker's own fetch use
+// different resolvers, so if a hostname's DNS changes between the check and
+// the fetch, a private address could still be reached. The check closes the
+// stable cases (a name that already resolves privately, a redirect to a
+// private address); it cannot close a record that flips in between.
+
+function parseIPv4(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const v = Number(p);
+    if (v < 0 || v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n;
+}
+
+function isPrivateIPv4(n: number): boolean {
+  const top = n >>> 24;
+  if (top === 0 || top === 10 || top === 127) return true; // 0/8, 10/8, 127/8
+  // Bitwise & yields a signed 32-bit value, so compare unsigned (>>> 0);
+  // without it, 192.168.0.1 and friends never match their own masks.
+  if (((n & 0xfff00000) >>> 0) === 0xac100000) return true; // 172.16/12
+  if (((n & 0xffff0000) >>> 0) === 0xc0a80000) return true; // 192.168/16
+  if (((n & 0xffff0000) >>> 0) === 0xa9fe0000) return true; // 169.254/16 link local, incl. 169.254.169.254
+  return false;
+}
+
+// Parses an IPv6 address (no brackets) to a 128-bit bigint, handling ::
+// compression and an embedded IPv4 tail in dotted or hex form. Returns null
+// for anything that is not a valid IPv6 address.
+function parseIPv6(ip: string): bigint | null {
+  let addr = ip.toLowerCase();
+  let tail: number | null = null;
+  if (addr.includes(".")) {
+    const lastColon = addr.lastIndexOf(":");
+    const n = parseIPv4(addr.slice(lastColon + 1));
+    if (n === null) return null;
+    tail = n;
+    addr = addr.slice(0, lastColon);
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const parseGroups = (s: string): number[] | null => {
+    if (s === "") return [];
+    const out: number[] = [];
+    for (const g of s.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const left = parseGroups(halves[0]);
+  const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+  if (left === null || right === null) return null;
+  const want = tail === null ? 8 : 6;
+  let groups: number[];
+  if (halves.length === 2) {
+    const missing = want - left.length - right.length;
+    if (missing < 0) return null;
+    groups = [...left, ...Array(missing).fill(0), ...right];
+  } else {
+    if (left.length !== want) return null;
+    groups = left;
+  }
+  let value = 0n;
+  for (const g of groups) value = (value << 16n) | BigInt(g);
+  if (tail !== null) value = (value << 32n) | BigInt(tail);
+  return value;
+}
+
+// True when the IP is private, loopback, or link-local. An unparseable value
+// is refused rather than guessed.
+export function isPrivateIP(ip: string): boolean {
+  const v = ip.trim().toLowerCase();
+  if (v.includes(":")) {
+    const n = parseIPv6(v);
+    if (n === null) return true;
+    if (n === 0n) return true; // :: (unspecified)
+    if (n === 1n) return true; // ::1 loopback
+    if ((n >> 121n) === 126n) return true; // fc00::/7 unique local
+    if ((n >> 118n) === 1018n) return true; // fe80::/10 link local
+    if ((n >> 32n) === 0xffffn) return isPrivateIPv4(Number(n & 0xffffffffn)); // ::ffff:a.b.c.d
+    return false;
+  }
+  const n = parseIPv4(v);
+  if (n === null) return true;
+  return isPrivateIPv4(n);
+}
+
+export function isPrivateHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/\.$/, "");
+  if (h === "localhost") return true;
+  if (h.endsWith(".local") || h.endsWith(".internal")) return true;
+  let ip = h;
+  if (ip.startsWith("[") && ip.endsWith("]")) ip = ip.slice(1, -1);
+  if (ip.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(ip)) return isPrivateIP(ip);
+  return false;
+}
+
+// DNS-over-HTTPS (Cloudflare), JSON form. A and AAAA are asked in parallel.
+// Results are cached for 60 seconds in memory, so a redirect chain or a
+// repeat inspection of one host does not re-ask for every hop.
+const DOH_URL = "https://cloudflare-dns.com/dns-query";
+const DOH_TIMEOUT_MS = 5000;
+const DNS_CACHE_TTL_MS = 60_000;
+const dnsCache = new Map<string, { ips: string[]; at: number }>();
+export function clearDnsCache(): void { dnsCache.clear(); }
+
+export async function resolveHostIPs(host: string, fetchFn: typeof fetch = fetch): Promise<string[]> {
+  const cached = dnsCache.get(host);
+  if (cached && Date.now() - cached.at < DNS_CACHE_TTL_MS) return cached.ips;
+  const query = async (type: string, answerType: number): Promise<string[]> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DOH_TIMEOUT_MS);
+    try {
+      const res = await fetchFn(`${DOH_URL}?name=${encodeURIComponent(host)}&type=${type}`, {
+        headers: { accept: "application/dns-json" },
+        signal: controller.signal,
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as any;
+      const answers = Array.isArray(data?.Answer) ? data.Answer : [];
+      return answers
+        .filter((a: any) => a?.type === answerType && typeof a?.data === "string")
+        .map((a: any) => a.data as string);
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const [a, aaaa] = await Promise.all([query("A", 1), query("AAAA", 28)]);
+  const ips = [...a, ...aaaa];
+  dnsCache.set(host, { ips, at: Date.now() });
+  return ips;
+}
+
+// Returns an error message when the URL must not be fetched, or null when
+// it is safe to fetch. A hostname that cannot be resolved is refused: the
+// check cannot verify it, so it does not guess.
+export async function checkTargetPublic(url: URL, fetchFn: typeof fetch = fetch): Promise<string | null> {
+  if (!["http:", "https:"].includes(url.protocol)) return "Only http and https URLs are allowed";
+  // Only the web ports, so the fetcher cannot be used to probe other services.
+  const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+  if (![80, 443, 8080, 8443].includes(port)) return "Only ports 80, 443, 8080, and 8443 are allowed";
+  if (isPrivateHost(url.hostname)) return "Private and local addresses are blocked";
+  const h = url.hostname.toLowerCase();
+  const isLiteral = h.startsWith("[") || /^\d+\.\d+\.\d+\.\d+$/.test(h);
+  if (isLiteral) return null;
+  let ips: string[];
+  try {
+    ips = await resolveHostIPs(h, fetchFn);
+  } catch {
+    return "Could not verify the target is a public address";
+  }
+  if (ips.length === 0) return "Could not verify the target is a public address";
+  for (const ip of ips) {
+    if (isPrivateIP(ip)) return "The target resolves to a private or local address";
+  }
+  return null;
+}
+
 
 // --- Webhook inbox hardening ---
 // Secret-bearing headers are redacted at storage time, so D1 never holds
@@ -442,10 +613,45 @@ async function enforceInboxCap(db: D1Database, webhookId: string): Promise<void>
   ).bind(webhookId, webhookId, HOOK_MAX_REQUESTS).run();
 }
 
+// Reads at most cap bytes of a response body, then cancels the stream, so
+// a huge response cannot blow the Worker's memory. The content-length
+// header is not trusted for this: the stream itself is capped either way.
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+export async function readCappedBody(response: Response, cap: number = MAX_RESPONSE_BYTES): Promise<{ buf: ArrayBuffer; capped: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { buf: new ArrayBuffer(0), capped: false };
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let capped = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > cap) {
+        capped = true;
+        const keep = value.slice(0, Math.max(0, value.byteLength - (total - cap)));
+        if (keep.byteLength) chunks.push(keep);
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* the stream may already be closed */ }
+  }
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return { buf: out.buffer, capped };
+}
+
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
 
   if (parts[1] === "subdomains" && request.method === "GET") {
+    const readLimited = limited(inspectRateLimiter, clientIp(request));
+    if (readLimited) return readLimited;
     const host = (url.searchParams.get("host") || "").trim().toLowerCase();
     if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || isPrivateHost(host)) {
       return json({ error: "Enter a valid public domain name" }, 400);
@@ -522,6 +728,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   }
 
   if (parts[1] === "inspect" && request.method === "POST") {
+    const inspectLimited = limited(inspectRateLimiter, clientIp(request));
+    if (inspectLimited) return inspectLimited;
     const body = await request.json().catch(() => null) as any;
     if (!body || typeof body.url !== "string") return json({ error: "url is required" }, 400);
     let target: URL;
@@ -531,11 +739,21 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     } catch {
       return json({ error: "Enter a valid http or https URL" }, 400);
     }
-    if (isPrivateHost(target.hostname)) return json({ error: "Private and local addresses are blocked" }, 400);
+    const targetError = await checkTargetPublic(target);
+    if (targetError) return json({ error: targetError }, 400);
 
     const method = typeof body.method === "string" ? body.method.toUpperCase() : "GET";
     if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(method)) {
       return json({ error: "Unsupported method" }, 400);
+    }
+    if (method !== "GET" && method !== "HEAD") {
+      const writeLimited = limited(inspectWriteLimiter, clientIp(request));
+      if (writeLimited) return writeLimited;
+    }
+    // The body forwarded to the target is capped, like the response body.
+    const requestBody = typeof body.body === "string" ? body.body : undefined;
+    if (requestBody !== undefined && requestBody.length > MAX_BODY) {
+      return json({ error: "Request body too large (max 200 KB)" }, 400);
     }
     const followRedirects = body.followRedirects !== false;
     const timeoutMs = Math.min(30000, Math.max(1000, Number(body.timeoutMs || 10000)));
@@ -561,8 +779,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       try {
         response = await fetchTarget(current, env, {
           method,
-          headers: { ...customHeaders, "user-agent": "http-inspector/0.1 (+https://http.avenash-kumar.com)" },
-          body: method === "GET" || method === "HEAD" ? undefined : (typeof body.body === "string" ? body.body : undefined),
+          headers: { ...customHeaders, "user-agent": USER_AGENT },
+          body: method === "GET" || method === "HEAD" ? undefined : requestBody,
           redirect: "manual",
           signal: controller.signal,
         });
@@ -584,6 +802,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         } catch {
           break;
         }
+        // Every hop is checked before it is followed, so a public URL
+        // cannot redirect the fetcher to an internal one.
+        const hopError = await checkTargetPublic(current);
+        if (hopError) {
+          return json({ error: `Redirect blocked: ${hopError}`, redirects }, 400);
+        }
         if (response.status === 303) {
           // Per HTTP, a 303 turns the follow up into a GET. Keep it simple and continue with GET.
         }
@@ -598,7 +822,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       return json({ ...row, timing: { totalMs, ttfbMs, downloadMs: 0, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." }, tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." } });
     }
 
-    const buf = await response.arrayBuffer();
+    const { buf, capped } = await readCappedBody(response);
     const headers = headersToArray(response.headers);
     const contentType = response.headers.get("content-type");
     const mediaType = mediaTypeFor(contentType);
@@ -609,16 +833,20 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     // preview from the original URL instead. History is stored in the
     // visitor's browser localStorage, not in D1, so nothing is inserted here.
     let bodyText = "";
-    let truncated = false;
+    let truncated = capped;
     if (mediaType === "text") {
       const text = new TextDecoder().decode(buf);
-      truncated = text.length > MAX_BODY;
-      bodyText = truncated ? text.slice(0, MAX_BODY) : text;
+      truncated = capped || text.length > MAX_BODY;
+      bodyText = text.length > MAX_BODY ? text.slice(0, MAX_BODY) : text;
     }
+    // Prefer the content-length header for the size, since the body read is
+    // capped at 5 MB and a larger response would otherwise under-report.
+    const contentLength = Number(response.headers.get("content-length") || "0");
+    const sizeBytes = contentLength > 0 ? contentLength : buf.byteLength;
 
     return json({
       id, method, url: target.toString(), status: response.status, statusText: response.statusText,
-      createdAt: started, totalMs, ttfbMs, sizeBytes: buf.byteLength,
+      createdAt: started, totalMs, ttfbMs, sizeBytes,
       contentType, mediaType, previewUrl: target.toString(), headers, body: bodyText, truncated, redirects, cookies,
       timing: { totalMs, ttfbMs, downloadMs, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." },
       tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." },
