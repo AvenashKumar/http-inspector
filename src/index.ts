@@ -143,6 +143,100 @@ export async function fetchCertSpotterNames(host: string): Promise<string[]> {
   }
 }
 
+// The latest certificate issued for one host, from the same Certificate
+// Transparency data as the subdomain lookup. Workers fetch does not expose
+// the TLS version or cipher of the outgoing connection, so this is what the
+// TLS tab shows instead: the issuer, validity dates, and expiry of the
+// newest certificate that covers the host. A cert covers the host when one
+// of its names is the host itself, or a wildcard for exactly one label
+// deeper. Honest limit: CT
+// logs record issued certificates, so the live server may serve a different
+// certificate than the latest one issued.
+export interface LatestCert {
+  issuer: string;
+  commonName: string;
+  notBefore: string;
+  notAfter: string;
+  serialNumber: string;
+}
+
+// One crt.sh query with retries on server errors, like the subdomain
+// lookup. Returns the parsed certificate rows.
+async function queryCrtSh(q: string, fetchFn: typeof fetch = fetch): Promise<{ issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+  try {
+    let lastError: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+      const res = await fetchFn(`https://crt.sh/?q=${encodeURIComponent(q)}&output=json`, {
+        signal: controller.signal,
+        headers: { "user-agent": USER_AGENT },
+      });
+      if (res.ok) {
+        const text = await res.text();
+        if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+        const certs = JSON.parse(text) as { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[];
+        return Array.isArray(certs) ? certs : [];
+      }
+      lastError = new Error(`crt.sh failed with status ${res.status}`);
+      await res.text().catch(() => {});
+      if (res.status < 500 || res.status >= 600) break;
+    }
+    throw lastError || new Error("crt.sh lookup failed");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The newest certificate in the rows that covers the host: one of its names
+// is the host itself, or a wildcard for exactly one label deeper (so
+// *.example.com covers www.example.com, but not example.com itself).
+function pickLatestCert(
+  certs: { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[],
+  host: string,
+): { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string } | null {
+  const h = host.toLowerCase();
+  let best: { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string } | null = null;
+  for (const c of certs) {
+    if (typeof c?.not_after !== "string" || typeof c?.not_before !== "string") continue;
+    const names = (c.name_value || "").split("\n").map((n) => n.trim().toLowerCase());
+    const covers = names.some((n) => {
+      if (n === h) return true;
+      if (!n.startsWith("*.")) return false;
+      const base = n.slice(2);
+      return h.endsWith("." + base) && h.split(".").length === base.split(".").length + 1;
+    });
+    if (!covers) continue;
+    if (!best || Date.parse(c.not_after) > Date.parse(best.not_after || "")) best = c;
+  }
+  if (!best || typeof best.not_before !== "string" || typeof best.not_after !== "string") return null;
+  return best;
+}
+
+export async function fetchLatestCert(host: string, fetchFn: typeof fetch = fetch): Promise<LatestCert | null> {
+  let best = pickLatestCert(await queryCrtSh(host, fetchFn), host);
+  if (!best) {
+    // An exact crt.sh query only returns certificates that name the host
+    // itself, so a host covered only by a wildcard (*.example.com) comes
+    // back empty. Fall back to the parent domain's certificates, which do
+    // include its wildcards. A two-label host has no parent worth asking:
+    // %.com would be the whole internet.
+    const parent = host.split(".").slice(1).join(".");
+    if (parent.includes(".")) {
+      best = pickLatestCert(await queryCrtSh(`%.${parent}`, fetchFn), host);
+    }
+  }
+  if (!best) return null;
+  return {
+    issuer: best.issuer_name || "",
+    commonName: best.common_name || "",
+    notBefore: best.not_before as string,
+    notAfter: best.not_after as string,
+    serialNumber: best.serial_number || "",
+  };
+}
+
 function mediaTypeFor(contentType: string | null): "image" | "audio" | "video" | "pdf" | "binary" | "text" {
   const ct = (contentType || "").toLowerCase();
   if (ct.startsWith("image/")) return "image";
@@ -649,6 +743,29 @@ export async function readCappedBody(response: Response, cap: number = MAX_RESPO
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
 
+  if (parts[1] === "cert" && request.method === "GET") {
+    const readLimited = limited(inspectRateLimiter, clientIp(request));
+    if (readLimited) return readLimited;
+    const host = (url.searchParams.get("host") || "").trim().toLowerCase();
+    if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || isPrivateHost(host)) {
+      return json({ error: "Enter a valid public domain name" }, 400);
+    }
+    let cert: LatestCert | null = null;
+    try {
+      cert = await fetchLatestCert(host);
+    } catch (e: any) {
+      return json({ host, error: `Certificate lookup failed: ${e?.message || "unknown error"}` });
+    }
+    if (!cert) return json({ host, error: "No certificate found in Certificate Transparency logs for this host" }, 404);
+    const notAfterMs = Date.parse(cert.notAfter);
+    const expired = Number.isFinite(notAfterMs) && notAfterMs <= Date.now();
+    const daysLeft = Number.isFinite(notAfterMs) ? Math.floor((notAfterMs - Date.now()) / (24 * 60 * 60 * 1000)) : null;
+    return json({
+      host, source: "crt.sh", ...cert, expired, daysLeft,
+      note: "From Certificate Transparency logs: the latest certificate issued for this host. The live server may serve a different certificate.",
+    });
+  }
+
   if (parts[1] === "subdomains" && request.method === "GET") {
     const readLimited = limited(inspectRateLimiter, clientIp(request));
     if (readLimited) return readLimited;
@@ -806,7 +923,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         // cannot redirect the fetcher to an internal one.
         const hopError = await checkTargetPublic(current);
         if (hopError) {
-          return json({ error: `Redirect blocked: ${hopError}`, redirects }, 400);
+          return json({ error: `Redirect blocked: ${hopError}`, redirects, finalUrl: current.toString() }, 400);
         }
         if (response.status === 303) {
           // Per HTTP, a 303 turns the follow up into a GET. Keep it simple and continue with GET.
@@ -818,7 +935,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
     const totalMs = Date.now() - started;
     if (!response) {
-      const row = { id, method, url: target.toString(), status: null, statusText: null, createdAt: started, totalMs, ttfbMs, sizeBytes: 0, contentType: null, mediaType: "text" as const, previewUrl: target.toString(), headers: [], body: "", redirects, error };
+      const row = { id, method, url: target.toString(), finalUrl: current.toString(), status: null, statusText: null, createdAt: started, totalMs, ttfbMs, sizeBytes: 0, contentType: null, mediaType: "text" as const, previewUrl: target.toString(), headers: [], body: "", redirects, error };
       return json({ ...row, timing: { totalMs, ttfbMs, downloadMs: 0, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." }, tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." } });
     }
 
@@ -845,7 +962,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const sizeBytes = contentLength > 0 ? contentLength : buf.byteLength;
 
     return json({
-      id, method, url: target.toString(), status: response.status, statusText: response.statusText,
+      id, method, url: target.toString(), finalUrl: current.toString(), status: response.status, statusText: response.statusText,
       createdAt: started, totalMs, ttfbMs, sizeBytes,
       contentType, mediaType, previewUrl: target.toString(), headers, body: bodyText, truncated, redirects, cookies,
       timing: { totalMs, ttfbMs, downloadMs, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." },

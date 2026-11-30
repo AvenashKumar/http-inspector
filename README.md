@@ -6,7 +6,10 @@ Check status, headers, timing, and redirects for any URL, from the server side, 
 
 - Inspect any http or https URL with GET, HEAD, POST, PUT, PATCH, DELETE, or OPTIONS
 - Real status, headers, body, size, total time, and time to first byte, measured by the Worker
-- Redirect chain, up to 5 redirects, with status and location for each hop
+- Redirect chain, up to 5 redirects, with status and location for each hop; a banner above the result shows the redirect count and the final URL
+- Headers grouped into Security, Caching, Cookies, CORS, and Other, with a search box, a pass/fail check for the six main security headers, Content-Security-Policy split into one directive per line, and very long values collapsed
+- TLS tab shows the certificate issuer, validity dates, and expiry from Certificate Transparency logs (`GET /api/cert?host=...`)
+- Shareable inspection links: the address bar updates to `?url=...&method=...` after an inspection, and opening such a link runs it again
 - Cookies from set-cookie headers, and copy as cURL
 - Recent inspection history, stored only in the visitor's browser localStorage (last 50)
 - Webhook inbox with a temporary endpoint, live capture, and a simulate button
@@ -16,7 +19,7 @@ Check status, headers, timing, and redirects for any URL, from the server side, 
 
 ## Honest limits
 
-Workers fetch does not expose DNS, TCP, or TLS timing, or the TLS version and cipher for the outgoing connection. This app reports total time, time to first byte, and download time, and shows DNS, TCP, and TLS as not available. It does not invent those numbers. The prototype used simulated timings. The real app uses real timings only.
+Workers fetch does not expose DNS, TCP, or TLS timing, or the TLS version and cipher for the outgoing connection. This app reports total time, time to first byte, and download time only; DNS, TCP, and TLS get no bars at all, and the reason sits behind an info toggle. The TLS tab shows the certificate issuer, validity dates, and expiry from Certificate Transparency logs instead, with the note that the live server may serve a different certificate than the latest one issued. It does not invent those numbers. The prototype used simulated timings. The real app uses real timings only.
 
 Private and local addresses are blocked, to avoid server side request forgery. The check runs on the hostname itself (localhost, 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, ::1, fc00::/7, fe80::/10, *.local, *.internal), on every IP the hostname resolves to via Cloudflare DNS-over-HTTPS, and again on every redirect hop before it is followed. Only http and https, and only ports 80, 443, 8080, and 8443. Honest limit: the DNS check and the Worker's own fetch use different resolvers, so if a hostname's DNS changes between the check and the fetch, a private address could still be reached. The check closes the stable cases (a name that already resolves privately, a redirect to a private address); it cannot close a record that flips in between. The rate limit is per isolate in memory, so it is a brake, not a hard global quota.
 
@@ -66,7 +69,9 @@ Do not paste tokens or account IDs in chat. Add them only in GitHub Secrets.
 
 ## API
 
-- `POST /api/inspect` with `{ method, url, headers, body, followRedirects, timeoutMs }`. The response includes `mediaType` (`text`, `image`, `audio`, `video`, `pdf`, or `binary`) and `previewUrl`. Binary bodies are never returned as text, so image, audio, video, and PDF results render as a preview in the UI instead of garbled bytes.
+- `POST /api/inspect` with `{ method, url, headers, body, followRedirects, timeoutMs }`. The response includes `mediaType` (`text`, `image`, `audio`, `video`, `pdf`, or `binary`), `previewUrl`, and `finalUrl` (the URL after redirects). Binary bodies are never returned as text, so image, audio, video, and PDF results render as a preview in the UI instead of garbled bytes.
+- `GET /api/cert?host=...`, returns the latest certificate issued for the host from Certificate Transparency logs (issuer, common name, validity dates, expired flag, days left); a host covered only by a wildcard is found through its parent domain. Bad hosts return 400, hosts with no certificate return 404.
+- `GET /api/subdomains?host=...`, returns direct subdomains from Certificate Transparency logs
 - Inspection history is stored in the visitor's browser localStorage (last 50), not in D1. D1 is only used for webhook inboxes, which must receive requests from other servers while the visitor's browser is closed.
 - `POST /api/webhooks`, creates an inbox and returns its endpoint
 - `GET /api/webhooks/:id`, returns the inbox with its created and expiry times; unknown and expired ids both return 404
