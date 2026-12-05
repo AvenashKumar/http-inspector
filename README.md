@@ -73,7 +73,7 @@ Do not paste tokens or account IDs in chat. Add them only in GitHub Secrets.
 ## API
 
 - `POST /api/inspect` with `{ method, url, headers, body, followRedirects, timeoutMs }`. The response includes `mediaType` (`text`, `image`, `audio`, `video`, `pdf`, or `binary`), `previewUrl`, and `finalUrl` (the URL after redirects). Binary bodies are never returned as text, so image, audio, video, and PDF results render as a preview in the UI instead of garbled bytes.
-- `GET /api/cert?host=...`, returns the latest certificate issued for the host from Certificate Transparency logs (issuer, common name, validity dates, expired flag, days left); a host covered only by a wildcard is found through its parent domain. Bad hosts return 400, hosts with no certificate return 404.
+- `GET /api/cert?host=...`, returns the latest certificate issued for the host from Certificate Transparency logs (issuer, common name, validity dates, expired flag, days left); a host covered only by a wildcard is found through its parent domain. crt.sh is tried first, with a fresh timeout per retry, and Cert Spotter is the fallback when crt.sh fails. Results are cached in D1 for a day, and a stale cached certificate is served when both live sources fail. Bad hosts return 400, hosts with no certificate return 404.
 - `GET /api/subdomains?host=...`, returns direct subdomains from Certificate Transparency logs
 - Inspection history is stored in the visitor's browser localStorage (last 50), not in D1. D1 is only used for webhook inboxes, which must receive requests from other servers while the visitor's browser is closed.
 - `POST /api/webhooks`, creates an inbox and returns its endpoint
