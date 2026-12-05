@@ -161,14 +161,18 @@ export interface LatestCert {
 }
 
 // One crt.sh query with retries on server errors, like the subdomain
-// lookup. Returns the parsed certificate rows.
+// lookup. A fresh timer is started for every attempt: the timer used to
+// span all three attempts, so a slow first attempt could eat the whole
+// 15 second budget and abort a retry mid-flight, which surfaced live as
+// "Certificate lookup failed: The operation was aborted". Returns the
+// parsed certificate rows.
 async function queryCrtSh(q: string, fetchFn: typeof fetch = fetch): Promise<{ issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[]> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
-  try {
-    let lastError: any = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+  let lastError: any = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+    try {
       const res = await fetchFn(`https://crt.sh/?q=${encodeURIComponent(q)}&output=json`, {
         signal: controller.signal,
         headers: { "user-agent": USER_AGENT },
@@ -182,8 +186,51 @@ async function queryCrtSh(q: string, fetchFn: typeof fetch = fetch): Promise<{ i
       lastError = new Error(`crt.sh failed with status ${res.status}`);
       await res.text().catch(() => {});
       if (res.status < 500 || res.status >= 600) break;
+    } catch (e: any) {
+      lastError = e;
+      break;
+    } finally {
+      clearTimeout(timer);
     }
-    throw lastError || new Error("crt.sh lookup failed");
+  }
+  throw lastError || new Error("crt.sh lookup failed");
+}
+
+// Cert Spotter issuances API: the same Certificate Transparency data as
+// crt.sh, used when crt.sh fails. Each issuance carries the DNS names,
+// issuer, validity dates, and serial. No key is needed. The rows are
+// normalized into the same shape as crt.sh rows, so pickLatestCert works
+// unchanged on them.
+async function queryCertSpotter(domain: string, fetchFn: typeof fetch = fetch): Promise<{ issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUBDOMAIN_LOOKUP_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(domain)}&include_subdomains=true&expand=dns_names&expand=issuer`, {
+      signal: controller.signal,
+      headers: { "user-agent": USER_AGENT },
+    });
+    if (!res.ok) throw new Error(`Cert Spotter failed with status ${res.status}`);
+    const text = await res.text();
+    if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+    const issuances = JSON.parse(text) as any[];
+    const rows: { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[] = [];
+    for (const item of Array.isArray(issuances) ? issuances : []) {
+      const dnsNames = Array.isArray(item?.dns_names) ? item.dns_names.filter((n: unknown) => typeof n === "string") : [];
+      const issuer = item?.issuer;
+      const issuerName = typeof issuer === "string" ? issuer : (issuer?.cname || issuer?.name || "");
+      const notBefore = typeof item?.not_before === "string" ? item.not_before : "";
+      const notAfter = typeof item?.not_after === "string" ? item.not_after : "";
+      if (!notBefore || !notAfter) continue;
+      rows.push({
+        issuer_name: issuerName,
+        common_name: dnsNames[0] || "",
+        not_before: notBefore,
+        not_after: notAfter,
+        serial_number: typeof item?.serial === "string" ? item.serial : "",
+        name_value: dnsNames.join("\n"),
+      });
+    }
+    return rows;
   } finally {
     clearTimeout(timer);
   }
@@ -214,19 +261,7 @@ function pickLatestCert(
   return best;
 }
 
-export async function fetchLatestCert(host: string, fetchFn: typeof fetch = fetch): Promise<LatestCert | null> {
-  let best = pickLatestCert(await queryCrtSh(host, fetchFn), host);
-  if (!best) {
-    // An exact crt.sh query only returns certificates that name the host
-    // itself, so a host covered only by a wildcard (*.example.com) comes
-    // back empty. Fall back to the parent domain's certificates, which do
-    // include its wildcards. A two-label host has no parent worth asking:
-    // %.com would be the whole internet.
-    const parent = host.split(".").slice(1).join(".");
-    if (parent.includes(".")) {
-      best = pickLatestCert(await queryCrtSh(`%.${parent}`, fetchFn), host);
-    }
-  }
+function toLatestCert(best: { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string } | null): LatestCert | null {
   if (!best) return null;
   return {
     issuer: best.issuer_name || "",
@@ -235,6 +270,105 @@ export async function fetchLatestCert(host: string, fetchFn: typeof fetch = fetc
     notAfter: best.not_after as string,
     serialNumber: best.serial_number || "",
   };
+}
+
+// The newest certificate for one host from crt.sh: an exact query first,
+// then the parent domain's certificates for a host covered only by a
+// wildcard (*.example.com). A two-label host has no parent worth asking:
+// %.com would be the whole internet.
+async function fetchLatestCertFromCrtSh(host: string, fetchFn: typeof fetch = fetch): Promise<LatestCert | null> {
+  let best = pickLatestCert(await queryCrtSh(host, fetchFn), host);
+  if (!best) {
+    const parent = host.split(".").slice(1).join(".");
+    if (parent.includes(".")) {
+      best = pickLatestCert(await queryCrtSh(`%.${parent}`, fetchFn), host);
+    }
+  }
+  return toLatestCert(best);
+}
+
+// The newest certificate for one host from Cert Spotter, the fallback when
+// crt.sh fails or finds nothing. Same parent-domain fallback for wildcard
+// only hosts: a query for the host itself does not return its parent's
+// wildcard certificates.
+async function fetchCertSpotterCert(host: string, fetchFn: typeof fetch = fetch): Promise<LatestCert | null> {
+  let best = pickLatestCert(await queryCertSpotter(host, fetchFn), host);
+  if (!best) {
+    const parent = host.split(".").slice(1).join(".");
+    if (parent.includes(".")) {
+      best = pickLatestCert(await queryCertSpotter(parent, fetchFn), host);
+    }
+  }
+  return toLatestCert(best);
+}
+
+// The latest certificate issued for one host, from Certificate Transparency.
+// crt.sh is tried first; Cert Spotter is the fallback when crt.sh fails or
+// finds nothing. Returns the certificate and which source it came from, or
+// null when neither source has a certificate for the host. Throws only when
+// both live sources fail, so the caller can serve a stale cached
+// certificate instead of an error.
+export async function fetchLatestCert(host: string, fetchFn: typeof fetch = fetch): Promise<{ cert: LatestCert | null; source: string }> {
+  let lastError: any = null;
+  try {
+    const fromCrtSh = await fetchLatestCertFromCrtSh(host, fetchFn);
+    if (fromCrtSh) return { cert: fromCrtSh, source: "crt.sh" };
+  } catch (e: any) {
+    lastError = e;
+  }
+  try {
+    const fromSpotter = await fetchCertSpotterCert(host, fetchFn);
+    if (fromSpotter) return { cert: fromSpotter, source: "Cert Spotter" };
+  } catch (e: any) {
+    lastError = e;
+  }
+  if (lastError) throw lastError;
+  return { cert: null, source: "" };
+}
+
+// Certificate results are cached in D1, one row per host, like the
+// subdomain cache, so a repeat lookup is a single row read instead of
+// another call to the certificate logs. The cache lives for a day; when
+// both live sources fail, a stale row is still served rather than an error.
+const CERT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export interface CertCacheRow {
+  cert: LatestCert;
+  source: string;
+  fetchedAt: number;
+}
+
+export async function readCertCache(db: D1Database, host: string): Promise<CertCacheRow | null> {
+  const row = await db.prepare("SELECT cert_json, source, fetched_at FROM cert_cache WHERE host = ?").bind(host).first<{ cert_json: string; source: string; fetched_at: number }>();
+  if (!row) return null;
+  let cert: LatestCert;
+  try {
+    cert = JSON.parse(row.cert_json);
+  } catch {
+    return null;
+  }
+  if (!cert || typeof cert.notBefore !== "string" || typeof cert.notAfter !== "string") return null;
+  return { cert, source: row.source, fetchedAt: row.fetched_at };
+}
+
+export async function writeCertCache(db: D1Database, host: string, cert: LatestCert, source: string): Promise<void> {
+  await db.prepare("INSERT OR REPLACE INTO cert_cache (host, cert_json, source, fetched_at) VALUES (?, ?, ?, ?)").bind(host, JSON.stringify(cert), source, Date.now()).run();
+}
+
+// One response shape for the certificate endpoint, shared by the live,
+// cached, and stale paths, so the TLS tab reads the same fields either way.
+function certResponse(host: string, cert: LatestCert, source: string, cached: boolean, stale: boolean): Response {
+  const notAfterMs = Date.parse(cert.notAfter);
+  const expired = Number.isFinite(notAfterMs) && notAfterMs <= Date.now();
+  const daysLeft = Number.isFinite(notAfterMs) ? Math.floor((notAfterMs - Date.now()) / (24 * 60 * 60 * 1000)) : null;
+  const note = stale
+    ? "From Certificate Transparency logs: the latest certificate issued for this host. Showing the last saved certificate because the live lookup failed. The live server may serve a different certificate."
+    : cached
+      ? "From Certificate Transparency logs: the latest certificate issued for this host. Served from the saved certificate, refreshed at most once a day. The live server may serve a different certificate."
+      : "From Certificate Transparency logs: the latest certificate issued for this host. The live server may serve a different certificate.";
+  return json({
+    host, source, cached, stale, ...cert, expired, daysLeft, note,
+  });
 }
 
 function mediaTypeFor(contentType: string | null): "image" | "audio" | "video" | "pdf" | "binary" | "text" {
@@ -799,20 +933,57 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (!host || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || isPrivateHost(host)) {
       return json({ error: "Enter a valid public domain name" }, 400);
     }
-    let cert: LatestCert | null = null;
+    const now = Date.now();
+    // 1. Fresh cache first: one D1 row read, no call to the certificate logs.
+    // Only rows saved from crt.sh count as fresh: the fallback source may
+    // return an older certificate, and treating it as fresh would hide a
+    // newer certificate crt.sh knows about until the cache expires.
     try {
-      cert = await fetchLatestCert(host);
-    } catch (e: any) {
-      return json({ host, error: `Certificate lookup failed: ${e?.message || "unknown error"}` });
+      const cached = await readCertCache(env.DB, host);
+      if (cached && cached.source === "crt.sh" && now - cached.fetchedAt < CERT_CACHE_TTL_MS) {
+        return certResponse(host, cached.cert, cached.source, true, false);
+      }
+    } catch {
+      // The cache table may not exist yet (migration not applied): fall
+      // through to the live sources instead of failing the request.
     }
-    if (!cert) return json({ host, error: "No certificate found in Certificate Transparency logs for this host" }, 404);
-    const notAfterMs = Date.parse(cert.notAfter);
-    const expired = Number.isFinite(notAfterMs) && notAfterMs <= Date.now();
-    const daysLeft = Number.isFinite(notAfterMs) ? Math.floor((notAfterMs - Date.now()) / (24 * 60 * 60 * 1000)) : null;
-    return json({
-      host, source: "crt.sh", ...cert, expired, daysLeft,
-      note: "From Certificate Transparency logs: the latest certificate issued for this host. The live server may serve a different certificate.",
-    });
+    // 2. Live: crt.sh with retries on server errors, then Cert Spotter.
+    let cert: LatestCert | null = null;
+    let source = "";
+    let lastError: any = null;
+    try {
+      const r = await fetchLatestCert(host);
+      cert = r.cert;
+      source = r.source;
+    } catch (e: any) {
+      lastError = e;
+    }
+    if (!cert) {
+      // 3. Both live sources failed: serve a stale saved certificate if one
+      // exists, rather than an error.
+      try {
+        const stale = await readCertCache(env.DB, host);
+        if (stale) {
+          return certResponse(host, stale.cert, stale.source, true, true);
+        }
+      } catch {}
+      // No live certificate and no stale cache. A live failure is reported
+      // as an error; a clean "no certificate found" is a 404.
+      if (lastError) {
+        return json({ host, error: `Certificate lookup failed: ${lastError?.message || "unknown error"}` });
+      }
+      return json({ host, error: "No certificate found in Certificate Transparency logs for this host" }, 404);
+    }
+    // 4. Save it for next time, but only when it came from crt.sh: the
+    // fallback source may return an older certificate, and caching that
+    // would hide a newer one crt.sh knows about until the cache expires. A
+    // failure to write never fails the request.
+    if (source === "crt.sh") {
+      try {
+        await writeCertCache(env.DB, host, cert, source);
+      } catch {}
+    }
+    return certResponse(host, cert, source, false, false);
   }
 
   if (parts[1] === "dns" && request.method === "GET") {
