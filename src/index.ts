@@ -99,8 +99,7 @@ export async function fetchCrtShNames(host: string): Promise<string[]> {
         headers: { "user-agent": USER_AGENT },
       });
       if (res.ok) {
-        const text = await res.text();
-        if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+        const text = await readCappedText(res, SUBDOMAIN_MAX_RESPONSE_BYTES);
         const certs = JSON.parse(text) as { name_value?: string }[];
         const names: string[] = [];
         for (const cert of Array.isArray(certs) ? certs : []) {
@@ -130,8 +129,7 @@ export async function fetchCertSpotterNames(host: string): Promise<string[]> {
       headers: { "user-agent": USER_AGENT },
     });
     if (!res.ok) throw new Error(`Cert Spotter failed with status ${res.status}`);
-    const text = await res.text();
-    if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+    const text = await readCappedText(res, SUBDOMAIN_MAX_RESPONSE_BYTES);
     const issuances = JSON.parse(text) as { dns_names?: string[] }[];
     const names: string[] = [];
     for (const item of Array.isArray(issuances) ? issuances : []) {
@@ -178,8 +176,7 @@ async function queryCrtSh(q: string, fetchFn: typeof fetch = fetch): Promise<{ i
         headers: { "user-agent": USER_AGENT },
       });
       if (res.ok) {
-        const text = await res.text();
-        if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+        const text = await readCappedText(res, SUBDOMAIN_MAX_RESPONSE_BYTES);
         const certs = JSON.parse(text) as { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[];
         return Array.isArray(certs) ? certs : [];
       }
@@ -210,8 +207,7 @@ async function queryCertSpotter(domain: string, fetchFn: typeof fetch = fetch): 
       headers: { "user-agent": USER_AGENT },
     });
     if (!res.ok) throw new Error(`Cert Spotter failed with status ${res.status}`);
-    const text = await res.text();
-    if (text.length > SUBDOMAIN_MAX_RESPONSE_BYTES) throw new Error("Too many certificates to list for this domain");
+    const text = await readCappedText(res, SUBDOMAIN_MAX_RESPONSE_BYTES);
     const issuances = JSON.parse(text) as any[];
     const rows: { issuer_name?: string; common_name?: string; not_before?: string; not_after?: string; serial_number?: string; name_value?: string }[] = [];
     for (const item of Array.isArray(issuances) ? issuances : []) {
@@ -442,15 +438,22 @@ async function routeFetch(request: Request, env: Env): Promise<Response> {
       if (request.headers.get("Upgrade") !== "websocket") {
         return json({ error: "Expected a WebSocket upgrade." }, 426);
       }
+      if (!sameOriginRequest(request)) return json({ error: "Cross-site WebSocket requests are not allowed" }, 403);
       const readLimited = limited(inboxReadLimiter, clientIp(request));
       if (readLimited) return readLimited;
-      const hook = await getLiveInbox(env.DB, id);
+      // A browser cannot set headers on a WebSocket, so the private read
+      // token rides in the query string here and nowhere else.
+      const hook = await getAuthorizedInbox(env.DB, id, url.searchParams.get("token"));
       if (!hook) return json({ error: "Webhook inbox not found" }, 404);
       const stub = env.INBOX_DO.get(env.INBOX_DO.idFromName(id));
       return stub.fetch(new Request("http://do/ws", request));
     }
 
-    if (path.startsWith("/demo/")) return handleDemo(request, url);
+    if (path.startsWith("/demo/")) {
+      const demoLimited = limited(demoLimiter, clientIp(request));
+      if (demoLimited) return demoLimited;
+      return handleDemo(request, url);
+    }
 
     if (path.startsWith("/hook/")) {
       const id = path.slice(6).split("/")[0];
@@ -470,6 +473,10 @@ export default {
 
   async queue(batch: MessageBatch<WebhookQueueMessage>, env: Env): Promise<void> {
     await handleQueue(batch, env);
+  },
+
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    await cleanupExpired(env.DB);
   },
 };
 
@@ -604,6 +611,19 @@ export function createRateLimiter(limit: number, windowMs: number) {
   const hits = new Map<string, number[]>();
   return {
     check(key: string, now = Date.now()): { allowed: boolean; retryAfterMs: number } {
+      // The map itself is bounded. Keys include caller-chosen values such
+      // as inbox ids, so without pruning a stream of distinct keys would
+      // grow the isolate's memory for as long as it lives.
+      if (hits.size > 10000) {
+        for (const [k, v] of hits) {
+          if (!v.some((t) => now - t < windowMs)) hits.delete(k);
+        }
+        while (hits.size > 10000) {
+          const oldest = hits.keys().next().value;
+          if (oldest === undefined) break;
+          hits.delete(oldest);
+        }
+      }
       const recent = (hits.get(key) || []).filter((t) => now - t < windowMs);
       if (recent.length >= limit) {
         return { allowed: false, retryAfterMs: windowMs - (now - recent[0]) };
@@ -616,11 +636,29 @@ export function createRateLimiter(limit: number, windowMs: number) {
 }
 
 export function clientIp(request: Request): string {
+  // Only the header Cloudflare itself sets. X-Forwarded-For is
+  // caller-supplied wherever cf-connecting-ip is missing, so trusting it
+  // as a fallback would let a caller pick a fresh rate limit bucket per
+  // request in any environment that does not strip it.
   const cf = request.headers.get("cf-connecting-ip");
-  if (cf) return cf.trim();
-  const xff = request.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim();
-  return "unknown";
+  return cf ? cf.trim() : "unknown";
+}
+
+// CSRF brake for browser callers. A request with no Origin at all is not a
+// browser form or fetch (curl and the e2e API client send none), so it
+// passes; a browser always sends Origin on a cross-site POST and on a
+// WebSocket upgrade, and that Origin must be this site. Sec-Fetch-Site is
+// checked too, for the browsers that send it.
+export function sameOriginRequest(request: Request): boolean {
+  const site = request.headers.get("sec-fetch-site");
+  if (site === "cross-site") return false;
+  const origin = request.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
 }
 
 function limited(limiter: ReturnType<typeof createRateLimiter>, key: string): Response | null {
@@ -645,6 +683,11 @@ const inspectRateLimiter = createRateLimiter(60, 60_000);
 // Writes (POST, PUT, PATCH, DELETE with a body) get a stricter limit than
 // plain GETs, since they can change state on the target.
 const inspectWriteLimiter = createRateLimiter(20, 60_000);
+// Every hook post also counts against a plain per-IP limit. The per-inbox
+// limit alone could be sidestepped by posting to a fresh random inbox id
+// each time, and each of those posts still costs a D1 read.
+const hookIpLimiter = createRateLimiter(240, 60_000);
+const demoLimiter = createRateLimiter(120, 60_000);
 
 // --- SSRF protection ---
 // The inspector fetches whatever URL the visitor asks for, so it must never
@@ -682,6 +725,14 @@ function isPrivateIPv4(n: number): boolean {
   if (((n & 0xfff00000) >>> 0) === 0xac100000) return true; // 172.16/12
   if (((n & 0xffff0000) >>> 0) === 0xc0a80000) return true; // 192.168/16
   if (((n & 0xffff0000) >>> 0) === 0xa9fe0000) return true; // 169.254/16 link local, incl. 169.254.169.254
+  if (((n & 0xffc00000) >>> 0) === 0x64400000) return true; // 100.64/10 CGNAT
+  if (((n & 0xffffff00) >>> 0) === 0xc0000000) return true; // 192.0.0/24 protocol assignments
+  if (((n & 0xffffff00) >>> 0) === 0xc0000200) return true; // 192.0.2/24 TEST-NET-1
+  if (((n & 0xffffff00) >>> 0) === 0xc0586300) return true; // 192.88.99/24 deprecated 6to4 relay
+  if (((n & 0xfffe0000) >>> 0) === 0xc6120000) return true; // 198.18/15 benchmarking
+  if (((n & 0xffffff00) >>> 0) === 0xc6336400) return true; // 198.51.100/24 TEST-NET-2
+  if (((n & 0xffffff00) >>> 0) === 0xcb007100) return true; // 203.0.113/24 TEST-NET-3
+  if (top >= 224) return true; // 224/4 multicast and 240/4 reserved, incl. 255.255.255.255
   return false;
 }
 
@@ -739,7 +790,20 @@ export function isPrivateIP(ip: string): boolean {
     if (n === 1n) return true; // ::1 loopback
     if ((n >> 121n) === 126n) return true; // fc00::/7 unique local
     if ((n >> 118n) === 1018n) return true; // fe80::/10 link local
+    if ((n >> 118n) === 1019n) return true; // fec0::/10 site local (deprecated, still routed by some stacks)
+    if ((n >> 120n) === 0xffn) return true; // ff00::/8 multicast
+    if ((n >> 64n) === (0x0100n << 48n)) return true; // 100::/64 discard only
+    if ((n >> 96n) === 0x20010db8n) return true; // 2001:db8::/32 documentation
+    if ((n >> 96n) === 0x20010000n) return true; // 2001::/32 Teredo, embeds an obfuscated IPv4
+    if ((n >> 112n) === 0x5f00n) return true; // 5f00::/16 SRv6 SIDs
     if ((n >> 32n) === 0xffffn) return isPrivateIPv4(Number(n & 0xffffffffn)); // ::ffff:a.b.c.d
+    // NAT64 carries a plain IPv4 in the low 32 bits, so 64:ff9b::a9fe:a9fe
+    // is the cloud metadata address wearing an IPv6 coat. The well-known
+    // prefix is judged by what it embeds; the local-use prefix is refused
+    // outright, since what it reaches is by definition local.
+    if ((n >> 32n) === (0x0064ff9bn << 64n)) return isPrivateIPv4(Number(n & 0xffffffffn)); // 64:ff9b::/96
+    if ((n >> 80n) === 0x0064ff9b0001n) return true; // 64:ff9b:1::/48 local-use NAT64
+    if ((n >> 112n) === 0x2002n) return isPrivateIPv4(Number((n >> 80n) & 0xffffffffn)); // 2002::/16 6to4 embeds its relay IPv4
     return false;
   }
   const n = parseIPv4(v);
@@ -795,6 +859,7 @@ export async function resolveHostIPs(host: string, fetchFn: typeof fetch = fetch
   if (cached && Date.now() - cached.at < DNS_CACHE_TTL_MS) return cached.ips;
   const [a, aaaa] = await Promise.all([dohQuery(host, "A", 1, fetchFn), dohQuery(host, "AAAA", 28, fetchFn)]);
   const ips = [...a, ...aaaa];
+  if (dnsCache.size > 5000) dnsCache.clear();
   dnsCache.set(host, { ips, at: Date.now() });
   return ips;
 }
@@ -825,6 +890,7 @@ export async function resolveDnsRecords(host: string, fetchFn: typeof fetch = fe
     dohQuery(host, "TXT", 16, fetchFn),
   ]);
   const records = { a, aaaa, cname, mx, txt };
+  if (dnsRecordsCache.size > 5000) dnsRecordsCache.clear();
   dnsRecordsCache.set(host, { records, at: Date.now() });
   return records;
 }
@@ -834,6 +900,11 @@ export async function resolveDnsRecords(host: string, fetchFn: typeof fetch = fe
 // check cannot verify it, so it does not guess.
 export async function checkTargetPublic(url: URL, fetchFn: typeof fetch = fetch): Promise<string | null> {
   if (!["http:", "https:"].includes(url.protocol)) return "Only http and https URLs are allowed";
+  // Credentials in the URL would be echoed back in the result, saved in
+  // the visitor's localStorage history, and written into the shareable
+  // link in the address bar. An Authorization header does the same job
+  // without any of that, and it is redacted everywhere it could be saved.
+  if (url.username || url.password) return "URLs with embedded credentials are not allowed. Send an Authorization header instead";
   // Only the web ports, so the fetcher cannot be used to probe other services.
   const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
   if (![80, 443, 8080, 8443].includes(port)) return "Only ports 80, 443, 8080, and 8443 are allowed";
@@ -860,14 +931,89 @@ export async function checkTargetPublic(url: URL, fetchFn: typeof fetch = fetch)
 // them. The UI redacts them again on display, which covers rows stored
 // before this change.
 const SECRET_HEADERS = new Set(["authorization", "proxy-authorization", "x-api-key", "x-auth-token", "cookie", "set-cookie"]);
+// The exact set missed the long tail senders actually use, such as
+// x-amz-security-token, private-token, x-gitlab-token, and apikey, so a
+// word pattern backs it up. Over-redacting a header that merely has
+// "token" in its name is the cheap direction to be wrong in.
+const SECRET_HEADER_PATTERN = /(^|[-_])(authorization|cookie|token|secret|password|passwd|credential|api[-_]?key|apikey|private[-_]?key|session|signature)([-_]|$)/i;
+export function isSecretHeaderName(name: string): boolean {
+  const n = String(name || "").toLowerCase();
+  return SECRET_HEADERS.has(n) || SECRET_HEADER_PATTERN.test(n);
+}
 export function redactSecretHeaders(headers: { name: string; value: string }[]): { name: string; value: string }[] {
-  return headers.map((h) => (SECRET_HEADERS.has(String(h.name || "").toLowerCase()) ? { name: h.name, value: "[redacted]" } : h));
+  return headers.map((h) => (isSecretHeaderName(h.name) ? { name: h.name, value: "[redacted]" } : h));
 }
 
+// --- Outgoing request hygiene ---
+// Headers the fetcher never forwards, whatever the visitor typed. Routing
+// and framing headers (host, content-length, transfer-encoding and
+// friends) could make the request the target sees disagree with the URL
+// that passed the SSRF check, and the cf- and x-forwarded- families would
+// let a visitor spoof Cloudflare's own view of who is calling. They are
+// dropped rather than rejected, because a pasted curl command often
+// carries a Host line and should still work.
+const FORBIDDEN_HEADERS = new Set(["host", "content-length", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "x-real-ip", "forwarded", "user-agent"]);
+const MAX_CUSTOM_HEADERS = 50;
+const MAX_HEADER_VALUE = 8192;
+export function sanitizeCustomHeaders(input: unknown): { headers: Record<string, string>; error: string | null } {
+  const headers: Record<string, string> = {};
+  if (!Array.isArray(input)) return { headers, error: null };
+  if (input.length > MAX_CUSTOM_HEADERS) return { headers, error: `Too many custom headers (max ${MAX_CUSTOM_HEADERS})` };
+  for (const h of input) {
+    if (!h || typeof h.name !== "string" || typeof h.value !== "string") continue;
+    const name = h.name.trim().toLowerCase();
+    if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name)) return { headers, error: "A custom header name is not valid" };
+    if (/[\r\n\0]/.test(h.value)) return { headers, error: "A custom header value is not valid" };
+    if (h.value.length > MAX_HEADER_VALUE) return { headers, error: "A custom header value is too long (max 8 KB)" };
+    if (FORBIDDEN_HEADERS.has(name) || name.startsWith("cf-") || name.startsWith("x-forwarded-") || name.startsWith("proxy-")) continue;
+    headers[name] = h.value;
+  }
+  return { headers, error: null };
+}
+
+// What the next hop of a redirect chain may carry. Two rules, both from
+// how browsers behave and both missing before: secret-bearing headers
+// never cross to a different origin, and a 303 (or a 301/302 after a
+// POST) turns the follow-up into a GET with no body. Without them, a
+// visitor testing an API with an Authorization header and a JSON body
+// would hand both to whatever origin the first target redirected to.
+export function planRedirect(
+  status: number,
+  method: string,
+  from: URL,
+  to: URL,
+  headers: Record<string, string>,
+  body: string | undefined,
+): { method: string; headers: Record<string, string>; body: string | undefined } {
+  let nextHeaders = { ...headers };
+  if (from.origin !== to.origin) {
+    nextHeaders = Object.fromEntries(Object.entries(nextHeaders).filter(([name]) => !isSecretHeaderName(name)));
+  }
+  const toGet = (status === 303 && method !== "GET" && method !== "HEAD") || ((status === 301 || status === 302) && method === "POST");
+  if (!toGet) return { method, headers: nextHeaders, body };
+  delete nextHeaders["content-type"];
+  return { method: "GET", headers: nextHeaders, body: undefined };
+}
+
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 function newInboxId(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return randomHex(16);
+}
+
+export async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 // Returns the inbox only when it exists and has not expired. Unknown and
@@ -878,6 +1024,50 @@ async function getLiveInbox(db: D1Database, id: string) {
   if (!row) return null;
   if (typeof row.expires_at === "number" && row.expires_at <= Date.now()) return null;
   return row;
+}
+
+// The inbox id is the sender's address, and it used to be the owner's key
+// as well: anyone handed a /hook/<id> endpoint to point a service at could
+// read every captured request, delete them, simulate new ones, and watch
+// the live socket. Reading now needs a separate private token that only
+// the creator's browser holds; D1 stores its SHA-256, never the token.
+// A missing or wrong token returns the same null as an unknown id, so the
+// 404 still reveals nothing. Inboxes created before the token existed
+// have no hash and keep working by id alone until they expire, which is at
+// most 24 hours after they were created.
+export async function getAuthorizedInbox(db: D1Database, id: string, token: string | null | undefined) {
+  const row = await getLiveInbox(db, id);
+  if (!row) return null;
+  const hash = row.read_token_hash;
+  if (typeof hash !== "string" || !hash) return row;
+  if (!token) return null;
+  return timingSafeEqual(await sha256Hex(token), hash) ? row : null;
+}
+
+function inboxToken(request: Request): string | null {
+  return request.headers.get("x-inbox-token");
+}
+
+// Hourly cleanup. Expiry was only ever checked on read, so expired
+// inboxes, their captured bodies, and old certificate cache rows stayed
+// in D1 forever. That is both a retention promise the UI makes ("kept for
+// 24 hours") and an easy way to grow the database on the free plan.
+export async function cleanupExpired(db: D1Database): Promise<void> {
+  const now = Date.now();
+  const cacheCutoff = now - 30 * 24 * 60 * 60 * 1000;
+  const statements = [
+    db.prepare("DELETE FROM webhook_requests WHERE webhook_id IN (SELECT id FROM webhooks WHERE expires_at IS NOT NULL AND expires_at <= ?)").bind(now),
+    db.prepare("DELETE FROM webhooks WHERE expires_at IS NOT NULL AND expires_at <= ?").bind(now),
+    db.prepare("DELETE FROM subdomain_cache WHERE fetched_at < ?").bind(cacheCutoff),
+    db.prepare("DELETE FROM cert_cache WHERE fetched_at < ?").bind(cacheCutoff),
+  ];
+  for (const statement of statements) {
+    try {
+      await statement.run();
+    } catch (e) {
+      console.error("cleanup statement failed", e);
+    }
+  }
 }
 
 // Bodies over the cap are rejected with 413, not stored and not truncated.
@@ -894,7 +1084,7 @@ async function enforceInboxCap(db: D1Database, webhookId: string): Promise<void>
 // a huge response cannot blow the Worker's memory. The content-length
 // header is not trusted for this: the stream itself is capped either way.
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
-export async function readCappedBody(response: Response, cap: number = MAX_RESPONSE_BYTES): Promise<{ buf: ArrayBuffer; capped: boolean }> {
+export async function readCappedBody(response: Response | Request, cap: number = MAX_RESPONSE_BYTES): Promise<{ buf: ArrayBuffer; capped: boolean }> {
   const reader = response.body?.getReader();
   if (!reader) return { buf: new ArrayBuffer(0), capped: false };
   const chunks: Uint8Array[] = [];
@@ -923,8 +1113,24 @@ export async function readCappedBody(response: Response, cap: number = MAX_RESPO
   return { buf: out.buffer, capped };
 }
 
+// The certificate logs get the same streaming cap as inspected targets.
+// Checking the length after res.text() was not a cap at all: the whole
+// response was already in memory by then.
+async function readCappedText(response: Response, cap: number): Promise<string> {
+  const { buf, capped } = await readCappedBody(response, cap);
+  if (capped) throw new Error("Too many certificates to list for this domain");
+  return new TextDecoder().decode(buf);
+}
+
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
+  // No CORS headers are sent anywhere, which stops other sites reading
+  // responses, but it never stopped them sending requests: a cross-site
+  // form with a text/plain body could drive /api/inspect from a visitor's
+  // browser. Browser mutations must come from this origin.
+  if (request.method !== "GET" && !sameOriginRequest(request)) {
+    return json({ error: "Cross-site requests are not allowed" }, 403);
+  }
 
   if (parts[1] === "cert" && request.method === "GET") {
     const readLimited = limited(inspectRateLimiter, clientIp(request));
@@ -1090,7 +1296,16 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (parts[1] === "inspect" && request.method === "POST") {
     const inspectLimited = limited(inspectRateLimiter, clientIp(request));
     if (inspectLimited) return inspectLimited;
-    const body = await request.json().catch(() => null) as any;
+    if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
+      return json({ error: "Content-Type must be application/json" }, 415);
+    }
+    // The envelope is capped while it streams in, before any JSON parsing,
+    // so the 200 KB forwarded-body limit cannot be bypassed by handing
+    // the parser a far larger document first.
+    const envelope = await readCappedBody(request, 512 * 1024);
+    if (envelope.capped) return json({ error: "Request too large (max 512 KB)" }, 413);
+    let body: any = null;
+    try { body = JSON.parse(new TextDecoder().decode(envelope.buf)); } catch { body = null; }
     if (!body || typeof body.url !== "string") return json({ error: "url is required" }, 400);
     let target: URL;
     try {
@@ -1117,12 +1332,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
     const followRedirects = body.followRedirects !== false;
     const timeoutMs = Math.min(30000, Math.max(1000, Number(body.timeoutMs || 10000)));
-    const customHeaders: Record<string, string> = {};
-    if (Array.isArray(body.headers)) {
-      for (const h of body.headers) {
-        if (h && typeof h.name === "string" && typeof h.value === "string") customHeaders[h.name] = h.value;
-      }
-    }
+    const sanitized = sanitizeCustomHeaders(body.headers);
+    if (sanitized.error) return json({ error: sanitized.error }, 400);
 
     const id = crypto.randomUUID();
     const started = Date.now();
@@ -1131,6 +1342,13 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     let response: Response | null = null;
     let error: string | null = null;
     let ttfbMs: number | null = null;
+    let hopMethod = method;
+    let hopHeaders = sanitized.headers;
+    let hopBody = requestBody;
+    // The final hop's timer stays armed while its body streams in. It used
+    // to be cleared as soon as the headers arrived, so a target could hold
+    // the Worker open indefinitely by trickling the body.
+    let bodyTimer: ReturnType<typeof setTimeout> | null = null;
 
     for (let i = 0; i <= MAX_REDIRECTS; i++) {
       const controller = new AbortController();
@@ -1138,9 +1356,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       const t0 = Date.now();
       try {
         response = await fetchTarget(current, env, {
-          method,
-          headers: { ...customHeaders, "user-agent": USER_AGENT },
-          body: method === "GET" || method === "HEAD" ? undefined : requestBody,
+          method: hopMethod,
+          headers: { ...hopHeaders, "user-agent": USER_AGENT },
+          body: hopMethod === "GET" || hopMethod === "HEAD" ? undefined : hopBody,
           redirect: "manual",
           signal: controller.signal,
         });
@@ -1150,27 +1368,33 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         clearTimeout(timer);
         break;
       }
-      clearTimeout(timer);
+      bodyTimer = timer;
       if (!response) break;
       if (followRedirects && [301, 302, 303, 307, 308].includes(response.status)) {
         const loc = response.headers.get("location");
         if (!loc) break;
         redirects.push({ status: response.status, location: loc, ms: Date.now() - t0 });
         if (i === MAX_REDIRECTS) break;
+        let next: URL;
         try {
-          current = new URL(loc, current);
+          next = new URL(loc, current);
         } catch {
           break;
         }
         // Every hop is checked before it is followed, so a public URL
         // cannot redirect the fetcher to an internal one.
-        const hopError = await checkTargetPublic(current);
+        const hopError = await checkTargetPublic(next);
         if (hopError) {
-          return json({ error: `Redirect blocked: ${hopError}`, redirects, finalUrl: current.toString() }, 400);
+          if (bodyTimer) clearTimeout(bodyTimer);
+          return json({ error: `Redirect blocked: ${hopError}`, redirects }, 400);
         }
-        if (response.status === 303) {
-          // Per HTTP, a 303 turns the follow up into a GET. Keep it simple and continue with GET.
-        }
+        const planned = planRedirect(response.status, hopMethod, current, next, hopHeaders, hopBody);
+        hopMethod = planned.method;
+        hopHeaders = planned.headers;
+        hopBody = planned.body;
+        current = next;
+        if (bodyTimer) clearTimeout(bodyTimer);
+        try { await response.body?.cancel(); } catch { /* nothing to release */ }
         continue;
       }
       break;
@@ -1182,7 +1406,15 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       return json({ ...row, timing: { totalMs, ttfbMs, downloadMs: 0, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." }, tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." }, transport: { compression: null, httpVersion: null, httpVersionNote: "Workers fetch does not expose the HTTP version of the response." } });
     }
 
-    const { buf, capped } = await readCappedBody(response);
+    let buf: ArrayBuffer;
+    let capped = false;
+    try {
+      ({ buf, capped } = await readCappedBody(response));
+    } catch {
+      return json({ error: `The target did not finish sending its body within ${timeoutMs} ms` }, 504);
+    } finally {
+      if (bodyTimer) clearTimeout(bodyTimer);
+    }
     const headers = headersToArray(response.headers);
     const contentType = response.headers.get("content-type");
     const mediaType = mediaTypeFor(contentType);
@@ -1220,7 +1452,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     return json({
       id, method, url: target.toString(), finalUrl: current.toString(), status: response.status, statusText: response.statusText,
       createdAt: started, totalMs, ttfbMs, sizeBytes,
-      contentType, mediaType, previewUrl: target.toString(), headers, body: bodyText, truncated, redirects, cookies,
+      // The preview loads in the visitor's own browser, so it points at
+      // the final URL the SSRF check actually cleared, and a redirect
+      // response gets no preview at all. Pointing an <img> or <embed> at
+      // the original URL would let the browser follow a Location header
+      // the Worker had refused, including one aimed at the visitor's LAN.
+      contentType, mediaType, previewUrl: response.status >= 300 && response.status < 400 ? "" : current.toString(), headers, body: bodyText, truncated, redirects, cookies,
       timing: { totalMs, ttfbMs, downloadMs, dnsMs: null, tcpMs: null, tlsMs: null, note: "Workers fetch does not expose DNS, TCP, or TLS timing, so those are shown as not available, not simulated." },
       tls: { available: false, note: "Workers fetch does not expose the TLS version or cipher for the outgoing connection." },
       transport: { compression: contentEncoding, httpVersion: null, httpVersionNote: "Workers fetch does not expose the HTTP version of the response." },
@@ -1239,16 +1476,20 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     // because the lookup is by id string, so existing inboxes keep working
     // until they expire.
     const id = newInboxId();
+    // The private half of the inbox. The endpoint goes to whoever sends
+    // the webhooks; this token stays in the creator's browser and is the
+    // only thing that opens the captured requests.
+    const readToken = randomHex(32);
     const now = Date.now();
-    await env.DB.prepare("INSERT INTO webhooks (id, created_at, expires_at) VALUES (?, ?, ?)").bind(id, now, now + 24 * 60 * 60 * 1000).run();
+    await env.DB.prepare("INSERT INTO webhooks (id, created_at, expires_at, read_token_hash) VALUES (?, ?, ?, ?)").bind(id, now, now + 24 * 60 * 60 * 1000, await sha256Hex(readToken)).run();
     const base = env.BASE_URL.replace(/\/$/, "");
-    return json({ id, endpoint: `${base}/hook/${id}`, expiresAt: now + 24 * 60 * 60 * 1000 }, 201);
+    return json({ id, readToken, endpoint: `${base}/hook/${id}`, expiresAt: now + 24 * 60 * 60 * 1000 }, 201);
   }
 
   if (parts[1] === "webhooks" && parts.length === 3 && request.method === "GET") {
     const readLimited = limited(inboxReadLimiter, clientIp(request));
     if (readLimited) return readLimited;
-    const hook = await getLiveInbox(env.DB, parts[2]);
+    const hook = await getAuthorizedInbox(env.DB, parts[2], inboxToken(request));
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     return json({ id: hook.id as string, createdAt: hook.created_at as number, expiresAt: hook.expires_at as number });
   }
@@ -1256,7 +1497,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "requests" && request.method === "GET") {
     const readLimited = limited(inboxReadLimiter, clientIp(request));
     if (readLimited) return readLimited;
-    const hook = await getLiveInbox(env.DB, parts[2]);
+    const hook = await getAuthorizedInbox(env.DB, parts[2], inboxToken(request));
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const rows = await env.DB.prepare("SELECT * FROM webhook_requests WHERE webhook_id = ? ORDER BY received_at DESC LIMIT 100").bind(parts[2]).all();
     return json({ requests: rows.results || [] });
@@ -1267,7 +1508,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (parts[1] === "webhooks" && parts.length === 4 && parts[3] === "requests" && request.method === "DELETE") {
     const readLimited = limited(inboxReadLimiter, clientIp(request));
     if (readLimited) return readLimited;
-    const hook = await getLiveInbox(env.DB, parts[2]);
+    const hook = await getAuthorizedInbox(env.DB, parts[2], inboxToken(request));
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const result = await env.DB.prepare("DELETE FROM webhook_requests WHERE webhook_id = ?").bind(parts[2]).run();
     return json({ ok: true, deleted: result.meta.changes });
@@ -1278,7 +1519,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (parts[1] === "webhooks" && parts.length === 5 && parts[3] === "requests" && request.method === "DELETE") {
     const readLimited = limited(inboxReadLimiter, clientIp(request));
     if (readLimited) return readLimited;
-    const hook = await getLiveInbox(env.DB, parts[2]);
+    const hook = await getAuthorizedInbox(env.DB, parts[2], inboxToken(request));
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const row = await env.DB.prepare("SELECT id FROM webhook_requests WHERE id = ? AND webhook_id = ?").bind(parts[4], parts[2]).first();
     if (!row) return json({ error: "Webhook request not found" }, 404);
@@ -1290,7 +1531,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const webhookId = parts[2];
     const readLimited = limited(inboxReadLimiter, clientIp(request));
     if (readLimited) return readLimited;
-    const hook = await getLiveInbox(env.DB, webhookId);
+    const hook = await getAuthorizedInbox(env.DB, webhookId, inboxToken(request));
     if (!hook) return json({ error: "Webhook inbox not found" }, 404);
     const sample = JSON.stringify({ event: "test", message: "Hello from HTTP Inspector", at: new Date().toISOString() }, null, 2);
     const requestId = crypto.randomUUID();
@@ -1310,6 +1551,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 }
 
 async function handleHook(request: Request, env: Env, id: string): Promise<Response> {
+  const ipLimited = limited(hookIpLimiter, clientIp(request));
+  if (ipLimited) return ipLimited;
   const postLimited = limited(hookPostLimiter, `${clientIp(request)}:${id}`);
   if (postLimited) return postLimited;
   const hook = await getLiveInbox(env.DB, id);
@@ -1322,11 +1565,15 @@ async function handleHook(request: Request, env: Env, id: string): Promise<Respo
   if (contentLength > HOOK_MAX_BODY) {
     return json({ error: "Request body too large (max 256 KB)" }, 413);
   }
-  const buf = await request.arrayBuffer().catch(() => null);
-  if (!buf) return json({ error: "Could not read request body" }, 400);
-  if (buf.byteLength > HOOK_MAX_BODY) {
+  // Read with the cap on the stream itself. arrayBuffer() buffered the
+  // whole body first, so a chunked request with no content-length could
+  // hand the Worker far more than 256 KB before the check ran.
+  const read = await readCappedBody(request, HOOK_MAX_BODY).catch(() => null);
+  if (!read) return json({ error: "Could not read request body" }, 400);
+  if (read.capped) {
     return json({ error: "Request body too large (max 256 KB)" }, 413);
   }
+  const buf = read.buf;
   const text = new TextDecoder().decode(buf);
   const requestId = crypto.randomUUID();
   await env.DB.prepare(

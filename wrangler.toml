@@ -45,3 +45,8 @@ new_sqlite_classes = ["InboxRoom"]
 
 [vars]
 BASE_URL = "https://http.avenash-kumar.com"
+
+# Hourly cleanup of expired inboxes and stale certificate cache rows.
+# Expiry was only checked on read before, so D1 kept everything forever.
+[triggers]
+crons = ["17 * * * *"]

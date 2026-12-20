@@ -2,6 +2,10 @@ import { test, expect, request } from "@playwright/test";
 
 const baseURL = process.env.E2E_BASE_URL || "https://http.avenash-kumar.com";
 const proxyServer = process.env.HTTPS_PROXY || process.env.https_proxy;
+// The endpoint id only posts; reading needs the private token. The
+// conditional keeps these tests green against a deployment that does
+// not return one yet, since CI runs them against the live site.
+const auth = (inbox: any) => (inbox && inbox.readToken ? { headers: { "x-inbox-token": inbox.readToken } } : {});
 const api = () => request.newContext(proxyServer && !baseURL.includes("localhost") ? { proxy: { server: proxyServer } } : {});
 
 async function inspect(ctx: Awaited<ReturnType<typeof api>>, data: Record<string, unknown>) {
@@ -204,11 +208,11 @@ test.describe("HTTP Inspector", () => {
     const inbox = await created.json();
     expect(inbox.id).toMatch(/^[0-9a-f]{32}$/);
     expect(inbox.endpoint).toContain(`/hook/${inbox.id}`);
-    const empty = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const empty = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     expect((await empty.json()).requests).toEqual([]);
-    const sim = await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {} });
+    const sim = await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {}, ...auth(inbox) });
     expect(sim.status()).toBe(200);
-    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     const requests = (await after.json()).requests;
     expect(requests.length).toBe(1);
     expect(requests[0].method).toBe("POST");
@@ -221,7 +225,7 @@ test.describe("HTTP Inspector", () => {
     const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
     expect(created.status()).toBe(201);
     const inbox = await created.json();
-    const meta = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}`);
+    const meta = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}`, auth(inbox));
     expect(meta.status()).toBe(200);
     const metaData = await meta.json();
     expect(metaData.id).toBe(inbox.id);
@@ -249,7 +253,7 @@ test.describe("HTTP Inspector", () => {
       headers: { "content-type": "application/json", "x-e2e": "yes" },
     });
     expect(posted.status()).toBe(200);
-    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     const requests = (await after.json()).requests;
     expect(requests.length).toBe(1);
     expect(requests[0].method).toBe("POST");
@@ -267,7 +271,7 @@ test.describe("HTTP Inspector", () => {
       headers: { "content-type": "application/json" },
     });
     expect(posted.status()).toBe(200);
-    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     const requests = (await after.json()).requests;
     expect(requests.length).toBe(1);
     // The query string was stored all along, the row just never showed it.
@@ -279,20 +283,20 @@ test.describe("HTTP Inspector", () => {
     const ctx = await api();
     const created = await ctx.post(`${baseURL}/api/webhooks`, { data: {} });
     const inbox = await created.json();
-    await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {} });
-    await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {} });
-    let list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`)).json()).requests;
+    await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {}, ...auth(inbox) });
+    await ctx.post(`${baseURL}/api/webhooks/${inbox.id}/simulate`, { data: {}, ...auth(inbox) });
+    let list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox))).json()).requests;
     expect(list.length).toBe(2);
-    const one = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests/${list[0].id}`);
+    const one = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests/${list[0].id}`, auth(inbox));
     expect(one.status()).toBe(200);
-    list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`)).json()).requests;
+    list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox))).json()).requests;
     expect(list.length).toBe(1);
-    const missing = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests/00000000-0000-0000-0000-000000000000`);
+    const missing = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests/00000000-0000-0000-0000-000000000000`, auth(inbox));
     expect(missing.status()).toBe(404);
-    const cleared = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const cleared = await ctx.delete(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     expect(cleared.status()).toBe(200);
     expect((await cleared.json()).deleted).toBe(1);
-    list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`)).json()).requests;
+    list = (await (await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox))).json()).requests;
     expect(list).toEqual([]);
     const unknownInbox = await ctx.delete(`${baseURL}/api/webhooks/00000000/requests`);
     expect(unknownInbox.status()).toBe(404);
@@ -337,7 +341,7 @@ test.describe("HTTP Inspector", () => {
       },
     });
     expect(posted.status()).toBe(200);
-    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     const requests = (await after.json()).requests;
     expect(requests.length).toBe(1);
     const stored = JSON.parse(requests[0].headers_json);
@@ -359,7 +363,7 @@ test.describe("HTTP Inspector", () => {
       headers: { "content-type": "text/plain" },
     });
     expect(posted.status()).toBe(413);
-    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`);
+    const after = await ctx.get(`${baseURL}/api/webhooks/${inbox.id}/requests`, auth(inbox));
     expect((await after.json()).requests).toEqual([]);
     await ctx.dispose();
   });

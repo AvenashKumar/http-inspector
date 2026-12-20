@@ -2,6 +2,14 @@ const $ = (id) => document.getElementById(id);
 let lastResult = null;
 let lastRequest = null;
 let inboxId = null;
+// The private read token for the open inbox. The endpoint id alone only
+// lets a sender post; this token, kept in this browser, opens the captures.
+let inboxToken = null;
+function inboxHeaders(extra) {
+  const h = { ...(extra || {}) };
+  if (inboxToken) h["x-inbox-token"] = inboxToken;
+  return h;
+}
 let hookPollTimer = null;
 let hookPollBusy = false;
 let lastHookKey = "";
@@ -74,6 +82,11 @@ function saveHistory(result) {
   } catch (e) {}
 }
 function mediaPreviewHtml(r) {
+  // No preview URL means the Worker saw a redirect and refused to point
+  // this browser at it. Loading it here would follow the Location header
+  // from the visitor's own network, which is exactly what the server-side
+  // SSRF check exists to prevent.
+  if (r.previewUrl === "") return `<p class="muted">No preview for a redirect response. Follow the redirect in the inspector, or turn on Follow redirects, so the final URL gets checked before anything loads it.</p>` + (r.body ? `<pre class="tab-body">${esc(r.body)}</pre>` : "");
   const url = esc(r.previewUrl || r.url || "");
   const links = `<p><a href="${url}" target="_blank" rel="noopener noreferrer">Open original</a> , <a href="${url}" download>Download</a></p>`;
   if (r.mediaType === "image") return `<img src="${url}" alt="Preview of ${url}" style="max-width:100%;height:auto;border-radius:8px">` + links;
@@ -88,8 +101,8 @@ function loadHistory() {
   const list = readHistory();
   $("history").innerHTML = list.length ? list.map((x) => `
     <details class="hook-item history-item" data-id="${esc(x.id)}">
-      <summary><strong>${x.status || "error"}</strong> ${esc(x.method)} ${esc(x.url)} , ${new Date(x.createdAt).toLocaleString()} , ${fmtMs(x.totalMs)}</summary>
-      <div class="history-detail"><p><strong>Status:</strong> ${x.status || "error"} ${esc(x.statusText || "")} , <strong>TTFB:</strong> ${fmtMs(x.ttfbMs)} , <strong>Total:</strong> ${fmtMs(x.totalMs)} , <strong>Size:</strong> ${fmtBytes(x.sizeBytes)} , <strong>Content type:</strong> ${esc(x.contentType || "n/a")}</p><p class="muted">Redirects</p><pre class="tab-body">${esc((x.redirects && x.redirects.length) ? x.redirects.map((r) => `${r.status} -> ${r.location} (${r.ms} ms)`).join("\n") : "No redirects followed.")}</pre><p class="muted">Headers</p><pre class="tab-body">${esc((x.headers || []).map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers returned.")}</pre><p class="muted">Body</p>${mediaPreviewHtml(x)}</div>
+      <summary><strong>${esc(x.status || "error")}</strong> ${esc(x.method)} ${esc(x.url)} , ${new Date(x.createdAt).toLocaleString()} , ${fmtMs(x.totalMs)}</summary>
+      <div class="history-detail"><p><strong>Status:</strong> ${esc(x.status || "error")} ${esc(x.statusText || "")} , <strong>TTFB:</strong> ${fmtMs(x.ttfbMs)} , <strong>Total:</strong> ${fmtMs(x.totalMs)} , <strong>Size:</strong> ${fmtBytes(x.sizeBytes)} , <strong>Content type:</strong> ${esc(x.contentType || "n/a")}</p><p class="muted">Redirects</p><pre class="tab-body">${esc((x.redirects && x.redirects.length) ? x.redirects.map((r) => `${r.status} -> ${r.location} (${r.ms} ms)`).join("\n") : "No redirects followed.")}</pre><p class="muted">Headers</p><pre class="tab-body">${esc((x.headers || []).map((h) => `${h.name}: ${h.value}`).join("\n") || "No headers returned.")}</pre><p class="muted">Body</p>${mediaPreviewHtml(x)}</div>
       <button type="button" class="btn btn-secondary inspect-again" data-url="${esc(x.url)}" data-method="${esc(x.method)}">Inspect again</button>
     </details>`).join("") : "<p class='muted'>No inspections yet.</p>";
   $("history").querySelectorAll(".inspect-again").forEach((b) => b.addEventListener("click", (e) => {
@@ -813,9 +826,21 @@ function loadInboxList() {
   $("inbox-list").querySelectorAll("[data-forget]").forEach((b) => b.addEventListener("click", () => { removeInbox(b.dataset.forget); loadInboxList(); }));
 }
 function inboxIdFromInput(raw) {
-  const m = String(raw || "").trim().match(/\/hook\/([A-Za-z0-9_-]{1,64})/);
+  const text = String(raw || "").trim();
+  const frag = text.match(/[#?&]inbox=([A-Za-z0-9_-]{1,64})/);
+  if (frag) return frag[1];
+  const m = text.match(/\/hook\/([A-Za-z0-9_-]{1,64})/);
   if (m) return m[1];
-  return String(raw || "").trim();
+  return text;
+}
+// A reopen link carries the private token in its fragment. An inbox this
+// browser created already has its token saved, so opening it by ID alone
+// still works here, while the bare endpoint opens nothing for anyone else.
+function inboxTokenFromInput(raw, id) {
+  const m = String(raw || "").match(/[#?&]token=([A-Za-z0-9_-]{1,128})/);
+  if (m) return m[1];
+  const saved = readInboxes().find((x) => x.id === id);
+  return saved && saved.readToken ? saved.readToken : null;
 }
 async function openInbox(raw) {
   const id = inboxIdFromInput(raw);
@@ -823,14 +848,16 @@ async function openInbox(raw) {
   $("mode-webhook").click();
   $("open-inbox-error").classList.add("hidden");
   if (!id) return;
-  const r = await fetch(`/api/webhooks/${encodeURIComponent(id)}`);
+  const token = inboxTokenFromInput(raw, id);
+  const r = await fetch(`/api/webhooks/${encodeURIComponent(id)}`, { headers: token ? { "x-inbox-token": token } : {} });
   if (!r.ok) {
-    $("open-inbox-error").textContent = "Inbox not found or expired. Check the ID or endpoint and try again.";
+    $("open-inbox-error").textContent = "Inbox not found, expired, or this browser does not hold its private read token. The endpoint alone only lets a sender post. Use the browser that created the inbox, or paste its full reopen link.";
     $("open-inbox-error").classList.remove("hidden");
     return;
   }
   const meta = await r.json();
   inboxId = meta.id;
+  inboxToken = token;
   inboxExpiresAt = meta.expiresAt;
   hookSeenIds = new Set();
   hookListRendered = false;
@@ -839,7 +866,7 @@ async function openInbox(raw) {
   $("inbox-url").textContent = `${location.origin}/hook/${meta.id}`;
   $("inbox-meta").textContent = `Created ${new Date(meta.createdAt).toLocaleString()}, expires ${fmtRelative(meta.expiresAt)}.`;
   renderTryIt();
-  saveInbox({ id: meta.id, createdAt: meta.createdAt, expiresAt: meta.expiresAt });
+  saveInbox({ id: meta.id, readToken: token, createdAt: meta.createdAt, expiresAt: meta.expiresAt });
   loadInboxList();
   refreshHooks();
   startHookLive();
@@ -911,7 +938,8 @@ function senderIp(headers) {
 // redacts them at storage time, so D1 never holds them; this covers rows
 // stored before that change) and left out of Copy as cURL.
 const SECRET_HEADERS = new Set(["authorization", "proxy-authorization", "x-api-key", "x-auth-token", "cookie", "set-cookie"]);
-function isSecretHeader(name) { return SECRET_HEADERS.has(String(name || "").toLowerCase()); }
+const SECRET_HEADER_PATTERN = /(^|[-_])(authorization|cookie|token|secret|password|passwd|credential|api[-_]?key|apikey|private[-_]?key|session|signature)([-_]|$)/i;
+function isSecretHeader(name) { const n = String(name || "").toLowerCase(); return SECRET_HEADERS.has(n) || SECRET_HEADER_PATTERN.test(n); }
 function displayHeaderValue(name, value) {
   return isSecretHeader(name) ? "[redacted]" : value;
 }
@@ -993,7 +1021,7 @@ function connectHookSocket() {
   if (hookSocket) { try { hookSocket.close(); } catch (e) {} hookSocket = null; }
   let ws;
   try {
-    ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws/inbox/" + encodeURIComponent(inboxId));
+    ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws/inbox/" + encodeURIComponent(inboxId) + (inboxToken ? "?token=" + encodeURIComponent(inboxToken) : ""));
   } catch (e) {
     scheduleHookSocketRetry();
     return;
@@ -1040,7 +1068,7 @@ async function refreshHooks() {
   if (!inboxId || hookPollBusy) return;
   hookPollBusy = true;
   try {
-    const r = await fetch(`/api/webhooks/${inboxId}/requests`);
+    const r = await fetch(`/api/webhooks/${inboxId}/requests`, { headers: inboxHeaders() });
     // A 404 means the inbox is gone (unknown or expired); stop polling and
     // the live socket instead of asking every 3 seconds forever.
     if (!r.ok) {
@@ -1153,7 +1181,7 @@ $("hook-list").addEventListener("click", async (e) => {
   } else if (btn.dataset.action === "copy-curl") {
     try { await navigator.clipboard.writeText(hookCurl(req, $("inbox-url").textContent.trim())); btn.textContent = "Copied."; } catch (err) { btn.textContent = "Copy failed."; }
   } else if (btn.dataset.action === "delete-request") {
-    await fetch(`/api/webhooks/${inboxId}/requests/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await fetch(`/api/webhooks/${inboxId}/requests/${encodeURIComponent(id)}`, { method: "DELETE", headers: inboxHeaders() });
     refreshHooks();
   }
 });
@@ -1166,13 +1194,14 @@ $("hook-method-filter").addEventListener("change", () => {
 $("hook-clear-all").addEventListener("click", async () => {
   if (!inboxId) return;
   if (!window.confirm || !window.confirm(`Delete all ${hookRequestCount} requests in this inbox?`)) return;
-  await fetch(`/api/webhooks/${inboxId}/requests`, { method: "DELETE" });
+  await fetch(`/api/webhooks/${inboxId}/requests`, { method: "DELETE", headers: inboxHeaders() });
   refreshHooks();
 });
 $("create-inbox").addEventListener("click", async () => {
   const r = await fetch("/api/webhooks", { method: "POST" });
   const d = await r.json();
   inboxId = d.id;
+  inboxToken = d.readToken || null;
   inboxExpiresAt = d.expiresAt;
   hookSeenIds = new Set();
   hookListRendered = false;
@@ -1181,7 +1210,7 @@ $("create-inbox").addEventListener("click", async () => {
   $("inbox-url").textContent = d.endpoint;
   $("inbox-meta").textContent = `Created ${new Date().toLocaleString()}, expires ${fmtRelative(d.expiresAt)}.`;
   renderTryIt();
-  saveInbox({ id: d.id, createdAt: Date.now(), expiresAt: d.expiresAt });
+  saveInbox({ id: d.id, readToken: inboxToken, createdAt: Date.now(), expiresAt: d.expiresAt });
   loadInboxList();
   refreshHooks();
   startHookLive();
@@ -1221,11 +1250,11 @@ $("copy-inbox-link").addEventListener("click", async () => {
   // The id goes in the fragment, not the query string: the fragment is
   // never sent to the server, so it never lands in server logs, and it is
   // stripped from the Referer.
-  try { await navigator.clipboard.writeText(`${location.origin}/#inbox=${inboxId}`); } catch (e) {}
+  try { await navigator.clipboard.writeText(`${location.origin}/#inbox=${inboxId}${inboxToken ? "&token=" + inboxToken : ""}`); } catch (e) {}
 });
 $("simulate-hook").addEventListener("click", async () => {
   if (!inboxId) return;
-  await fetch(`/api/webhooks/${inboxId}/simulate`, { method: "POST" });
+  await fetch(`/api/webhooks/${inboxId}/simulate`, { method: "POST", headers: inboxHeaders() });
   refreshHooks();
 });
 $("refresh-hook").addEventListener("click", refreshHooks);
@@ -1239,14 +1268,18 @@ loadInboxList();
 // in the query string or in history.
 const inboxParam = new URLSearchParams(location.hash.slice(1)).get("inbox") || new URLSearchParams(location.search).get("inbox");
 if (inboxParam) {
-  openInbox(inboxParam);
+  const inboxTokenParam = new URLSearchParams(location.hash.slice(1)).get("token");
+  openInbox(inboxTokenParam ? `#inbox=${inboxParam}&token=${inboxTokenParam}` : inboxParam);
   if (new URLSearchParams(location.search).get("inbox")) {
     try { history.replaceState(null, "", `/#inbox=${encodeURIComponent(inboxIdFromInput(inboxParam))}`); } catch (e) {}
   }
 }
-// A shared inspection link (?url=...&method=...) fills the form and runs
-// it on open. It is skipped when an inbox link is also present, so the
-// inbox tab wins and the two do not fight over the visible pane.
+// A shared inspection link (?url=...&method=...) fills the form, and runs
+// it on open only for GET and HEAD. A link that could make a visitor's
+// browser fire a DELETE or POST at a third party just by being opened is
+// a cross-site request forgery with extra steps, so write methods wait
+// for a real click on Inspect. It is skipped when an inbox link is also
+// present, so the inbox tab wins.
 const shareParams = new URLSearchParams(location.search);
 const sharedUrl = shareParams.get("url");
 if (sharedUrl && !inboxParam) {
@@ -1254,6 +1287,12 @@ if (sharedUrl && !inboxParam) {
   const methodSelect = $("method");
   if (Array.from(methodSelect.options).some((o) => o.value === sharedMethod)) methodSelect.value = sharedMethod;
   $("url").value = sharedUrl;
-  $("inspect-form").requestSubmit();
+  if (sharedMethod === "GET" || sharedMethod === "HEAD") {
+    $("inspect-form").requestSubmit();
+  } else {
+    const err = $("inspect-error");
+    err.textContent = `This shared link asks for a ${sharedMethod} request, which can change something on the target. Review the URL, then press Inspect yourself if you want to send it.`;
+    err.classList.remove("hidden");
+  }
 }
 

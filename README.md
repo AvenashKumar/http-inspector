@@ -31,12 +31,17 @@ Outgoing fetches identify themselves as HTTP-Inspector/1.0 (+https://http.avenas
 ## Security
 
 - Every response carries a strict Content-Security-Policy (scripts from self plus a hash for the one inline theme script, no unsafe-inline for scripts), X-Frame-Options DENY, Referrer-Policy no-referrer, Permissions-Policy with camera, microphone, and geolocation disabled, and X-Content-Type-Options nosniff. Strict-Transport-Security comes from Cloudflare's edge (confirmed live: max-age 15552000, includeSubDomains, preload), so the Worker does not set it twice.
-- Webhook inbox ids are 128-bit random (32 hex chars). Old 8-char ids still resolve until they expire. Unknown and expired ids return the same 404 on every endpoint, so a guessed id reveals nothing.
-- Secret-bearing headers (authorization, proxy-authorization, x-api-key, x-auth-token, cookie, set-cookie) are redacted at storage time, so D1 never holds them, and redacted again on display. The UI states the retention: headers and sender IP are kept for 24 hours.
+- Webhook inbox ids are 128-bit random (32 hex chars), and the id alone only lets a sender post. Reading, deleting, simulating, and the live socket need a separate private read token that stays in the creator's browser; D1 stores only its SHA-256. Unknown ids, expired ids, and a missing or wrong token all return the same 404, so a guessed id reveals nothing. Inboxes created before the token existed keep working by id alone until they expire, at most 24 hours.
+- Secret-bearing headers (authorization, cookie, and anything with token, secret, api key, session, or signature in its name) are redacted at storage time, so D1 never holds them, and redacted again on display. The UI states the retention: headers and sender IP are kept for 24 hours.
 - Webhook bodies over 256 KB are rejected with 413 and not stored. At most 100 requests are kept per inbox; older ones are dropped.
-- Rate limiting is in-memory and per IP (no D1 cost): 10 inbox creates a minute, 120 hook posts a minute per IP and inbox, 60 inbox reads a minute, 60 inspections a minute, 20 write inspections a minute. It resets when the isolate restarts and each isolate keeps its own counters, so it is a brake on abuse, not a hard global quota.
+- Rate limiting is in-memory and per IP (no D1 cost): 10 inbox creates a minute, 240 hook posts a minute per IP plus 120 per IP and inbox, 60 inbox reads a minute, 60 inspections a minute, 20 write inspections a minute. It resets when the isolate restarts and each isolate keeps its own counters, so it is a brake on abuse, not a hard global quota.
 - Inspection history stores a sanitized copy in the visitor's browser: secret response headers are redacted and cookies are dropped, and auth headers are left out of Copy as cURL. Fetched content is rendered as text or inside a preview element, never injected as HTML; the escaper covers quotes as well as angle brackets, so a crafted URL cannot break out of an attribute.
-- The webhook inbox reopen link uses the fragment (#inbox=<id>), not the query string, so the id is never sent to the server. External links that open a new tab carry rel="noopener noreferrer".
+- The webhook inbox reopen link uses the fragment (#inbox=<id>&token=<token>), not the query string, so neither value is sent to the server on page load. Treat that link like a password; the bare endpoint is the one to hand to a service. External links that open a new tab carry rel="noopener noreferrer".
+
+- The inspector refuses private, reserved, and embedded addresses (including NAT64 and 6to4 forms that carry a private IPv4 inside), resolves every hostname and every redirect hop before fetching, and allows only ports 80, 443, 8080, and 8443. Credentials in a URL are refused in favour of an Authorization header, routing and spoofing headers such as Host and CF-Connecting-IP are never forwarded, and secret headers never follow a redirect to a different origin, and a 303 (or a 301/302 after a POST) drops the request body and continues as a GET, the way browsers behave. A 307/308 keeps the method and body, also the way browsers behave, so a body can still reach the origin the first target redirects to.
+- Browser mutations must come from this origin, /api/inspect requires a JSON content type, and a shared inspection link only runs itself for GET and HEAD. Bodies are capped while they stream in, not after they are buffered.
+- An hourly cron deletes expired inboxes, their captures, and stale certificate cache rows, so the 24 hour retention the UI promises is what actually happens.
+- Honest limit: the DNS check and the Worker's own fetch use different resolvers, so a record that flips between the check and the fetch cannot be caught from inside a Worker. Media previews load from the final checked URL in the visitor's browser, never from a redirect response, which does reveal the visitor's address to that target.
 
 ## Tech
 
@@ -81,7 +86,7 @@ Do not paste tokens or account IDs in chat. Add them only in GitHub Secrets.
 - `GET /api/webhooks/:id/requests`
 - `POST /api/webhooks/:id/simulate`
 - `POST /hook/:id`, any method, records the request and returns 200; bodies over 256 KB return 413 and are not stored
-- Webhook inboxes are reopenable: every inbox created in the browser is saved in localStorage under `http-inspector-inboxes` (last 20) and shown in a My inboxes list, and any inbox can be reopened from a link like `/?inbox=<id>` or by pasting its ID or endpoint into the Open inbox box. Messages live on the server for 24 hours.
+- Webhook inboxes are reopenable: every inbox created in the browser is saved in localStorage under `http-inspector-inboxes` (last 20) and shown in a My inboxes list, and an inbox saved in this browser can be reopened by ID, and any inbox can be reopened from its full reopen link, which carries the private read token in the fragment. Messages live on the server for 24 hours.
 
 ## Design
 
