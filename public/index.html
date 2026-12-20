@@ -6,6 +6,12 @@
 <title>HTTP Inspector, check status, headers, TLS, and timing</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <meta name="description" content="Paste any URL to check its status, headers, TLS, and timing, and test webhooks without CORS blocking you. Free, no signup.">
+<link rel="canonical" href="https://http.avenash-kumar.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="HTTP Inspector">
+<meta property="og:title" content="HTTP Inspector, check status, headers, TLS, and timing">
+<meta property="og:description" content="Paste any URL to check its status, headers, TLS, and timing, and test webhooks without CORS blocking you. Free, no signup.">
+<meta property="og:url" content="https://http.avenash-kumar.com/">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/styles.css">
@@ -23,6 +29,7 @@
           <button type="button" id="theme-light" aria-pressed="true">Light</button>
           <button type="button" id="theme-dark" aria-pressed="false">Dark</button>
         </div>
+        <a class="btn btn-ghost" href="/security-headers-checker">Security headers</a>
         <a class="btn btn-ghost" href="https://github.com/AvenashKumar">GitHub</a>
       </div>
     </nav>
@@ -204,11 +211,16 @@
     </div>
     <div id="history"></div>
   </section>
+  <section class="card content-card">
+    <h2>Just want the security headers?</h2>
+    <p class="muted">The <a href="/security-headers-checker">security headers checker</a> grades a URL from A to F on its Content-Security-Policy, HSTS, frame protection, and the rest, then gives you one copy-paste snippet that fixes the gaps for Cloudflare Workers, nginx, Apache, or Express. It runs on this same engine, so the headers it grades are the headers a real visitor gets.</p>
+    <p><a class="btn btn-secondary" href="/security-headers-checker">Check security headers</a></p>
+  </section>
 </main>
 
 <footer class="footer">
   <div class="container">
-    <p>Built by <a href="https://www.avenash-kumar.com">Avenash Kumar</a>. Also try the <a href="https://go.avenash-kumar.com">Edge URL Shortener</a>. Code is on <a href="https://github.com/AvenashKumar">GitHub</a>.</p>
+    <p>Built by <a href="https://www.avenash-kumar.com">Avenash Kumar</a>. Also try the <a href="/security-headers-checker">security headers checker</a> and the <a href="https://go.avenash-kumar.com">Edge URL Shortener</a>. Code is on <a href="https://github.com/AvenashKumar">GitHub</a>.</p>
   </div>
 </footer>
 <script src="/app.js"></script>

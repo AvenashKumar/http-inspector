@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security Headers Checker: grade your CSP, HSTS and more, with the exact fix</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<meta name="description" content="Free security headers checker. Paste a URL for an A to F grade on CSP, HSTS, frame protection, nosniff, Referrer-Policy and Permissions-Policy, plus copy-paste fixes for Cloudflare Workers, nginx, Apache and Express. No signup, nothing stored.">
+<link rel="canonical" href="https://http.avenash-kumar.com/security-headers-checker">
+<meta name="robots" content="index, follow">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="HTTP Inspector">
+<meta property="og:title" content="Security Headers Checker, with the exact fix">
+<meta property="og:description" content="An A to F grade on the six headers that matter, what your site actually sent, and one snippet that fixes the gaps. Free, no signup, nothing stored.">
+<meta property="og:url" content="https://http.avenash-kumar.com/security-headers-checker">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Security Headers Checker, with the exact fix">
+<meta name="twitter:description" content="An A to F grade on CSP, HSTS, frame protection, nosniff, Referrer-Policy and Permissions-Policy, plus copy-paste fixes.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/styles.css">
+<script>
+(function(){try{var t=localStorage.getItem("http-inspector-theme");if(!t){t=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebApplication",
+      "name": "Security Headers Checker",
+      "url": "https://http.avenash-kumar.com/security-headers-checker",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Any",
+      "browserRequirements": "Requires JavaScript",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+      "author": { "@type": "Person", "name": "Avenash Kumar", "url": "https://www.avenash-kumar.com" },
+      "description": "Grades a URL from A to F on Content-Security-Policy, Strict-Transport-Security, frame protection, X-Content-Type-Options, Referrer-Policy and Permissions-Policy, and gives copy-paste fixes for Cloudflare Workers, nginx, Apache and Express."
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Which security headers does this checker grade?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Six checks: Content-Security-Policy, Strict-Transport-Security (HSTS), frame protection (X-Frame-Options or a CSP frame-ancestors directive), X-Content-Type-Options, Referrer-Policy and Permissions-Policy. Cookie flags are not scored here, because they depend on which cookies a given response sets. The full HTTP Inspector flags those per cookie." }
+        },
+        {
+          "@type": "Question",
+          "name": "How is the grade calculated?",
+          "acceptedAnswer": { "@type": "Answer", "text": "The score is weighted out of 100 rather than a count of headers present: CSP 25, HSTS 20, frame protection 15, X-Content-Type-Options 15, Permissions-Policy 15 and Referrer-Policy 10. A header that is present but weak, like a short HSTS max-age or a CSP that still allows inline scripts, earns half its points. 90 or more is an A, 75 a B, 60 a C, 40 a D, and below that an F." }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I paste the Content-Security-Policy fix straight into production?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Please do not. The snippet is a strict starter, not a policy written for your site, so it will break inline scripts, external fonts, analytics and embeds until you allow them. Send it as Content-Security-Policy-Report-Only first, read what the reports show, adjust, and only then enforce it. The other five headers are safe to add as they are." }
+        },
+        {
+          "@type": "Question",
+          "name": "Does the checker store the URLs I check?",
+          "acceptedAnswer": { "@type": "Answer", "text": "No. The fetch runs on a Cloudflare Worker, the grading happens in your browser, and nothing about a check is written to a database or to localStorage. A shared link simply re-runs the check when someone opens it." }
+        },
+        {
+          "@type": "Question",
+          "name": "Why does my site grade differently on different pages?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Headers are per response, not per site. A marketing page behind a CDN, an app page, an API route and a 404 can all come from different code with different headers. The checker grades the final response after redirects and says so when the status was not a normal page, so check the URLs your visitors actually load." }
+        },
+        {
+          "@type": "Question",
+          "name": "Is an A here proof that a site is secure?",
+          "acceptedAnswer": { "@type": "Answer", "text": "No. Headers are one cheap, worthwhile layer. They say nothing about authentication, injection, dependencies, or how the server itself is configured. Treat the grade as a checklist that takes an hour to fix, not as an audit." }
+        }
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<header class="hero">
+  <div class="container">
+    <nav class="nav">
+      <a class="brand" href="/">http<span class="brand-dot">.</span>avenash-kumar.com</a>
+      <div class="nav-actions">
+        <div class="theme-toggle" role="group" aria-label="Theme">
+          <button type="button" id="theme-light" aria-pressed="true">Light</button>
+          <button type="button" id="theme-dark" aria-pressed="false">Dark</button>
+        </div>
+        <a class="btn btn-ghost" href="/">HTTP Inspector</a>
+        <a class="btn btn-ghost" href="https://github.com/AvenashKumar/http-inspector">GitHub</a>
+      </div>
+    </nav>
+    <h1>Security headers checker.<br>Get the grade, and the fix.</h1>
+    <p class="sub">Paste a URL and see how its Content-Security-Policy, HSTS, frame protection, and the rest actually hold up, with one snippet that closes the gaps. Free, no signup, nothing stored.</p>
+    <div class="trust"><span>✓ A to F grade</span><span>✓ What your site really sent</span><span>✓ Copy-paste fixes</span></div>
+  </div>
+</header>
+
+<main class="container">
+  <section class="card inspector-card">
+    <form id="checker-form">
+      <div class="request-bar">
+        <input id="checker-url" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="example.com or https://example.com/login" aria-label="URL to check" required>
+        <button class="btn btn-primary" type="submit" id="check-btn">Check headers</button>
+      </div>
+      <div class="examples">
+        <span>Try:</span>
+        <button type="button" data-example="https://www.avenash-kumar.com">avenash-kumar.com</button>
+        <button type="button" data-example="https://example.com">example.com</button>
+        <button type="button" data-example="https://github.com">github.com</button>
+        <button type="button" data-example="https://http.avenash-kumar.com/demo/headers">A demo page with no security headers</button>
+      </div>
+      <p class="muted">The fetch runs on the server, so CORS does not block it and you see the headers a real visitor gets. Private and local addresses are refused, and every redirect hop is checked before it is followed.</p>
+    </form>
+    <p id="checker-status" class="muted" aria-live="polite"></p>
+    <p id="checker-error" class="error hidden"></p>
+    <div id="grade-result" class="hidden"></div>
+  </section>
+
+  <section class="card content-card">
+    <h2>The six checks, in plain language</h2>
+    <p class="muted">A security header is an instruction your server sends with a page, telling the browser what it is and is not allowed to do with that page. None of them need a login, a library, or a rebuild, which is why they are usually the cheapest security work a site can do.</p>
+    <div class="headers-table-wrap">
+      <table class="headers-table">
+        <thead><tr><th>Header</th><th>What it stops</th><th>Points</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Content-Security-Policy</strong></td><td>Limits where scripts, styles, and other resources may come from, so code injected into a page has nowhere to load from. The strongest header here, and the one most likely to break a site if it is pasted in untested.</td><td>25</td></tr>
+          <tr><td><strong>Strict-Transport-Security</strong></td><td>Tells the browser to only ever use HTTPS for this site, which blocks someone on the network downgrading a later visit to plain HTTP.</td><td>20</td></tr>
+          <tr><td><strong>Frame protection</strong></td><td>Stops another site putting your page in an invisible frame and tricking people into clicking it, which is clickjacking. X-Frame-Options counts, and so does a CSP frame-ancestors directive.</td><td>15</td></tr>
+          <tr><td><strong>X-Content-Type-Options</strong></td><td>With the value nosniff, the browser trusts the type your server declared instead of guessing, so an uploaded text file cannot be sniffed into a script.</td><td>15</td></tr>
+          <tr><td><strong>Permissions-Policy</strong></td><td>Switches off browser features the page does not need, like the camera, microphone, and geolocation, for the page and for anything it embeds.</td><td>15</td></tr>
+          <tr><td><strong>Referrer-Policy</strong></td><td>Limits how much of your URL travels to the next site when a visitor follows a link, which keeps private paths and tokens out of other people's logs.</td><td>10</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">Present is not the same as working, so the checker reads the values too. A report-only CSP blocks nothing, a CSP that still allows inline scripts gives up much of its value, an HSTS max-age of five minutes leaves most visits unprotected, and a misspelled X-Frame-Options value is simply ignored by browsers. Weak headers earn half points and an explanation rather than a pass they have not earned.</p>
+  </section>
+
+  <section class="card content-card">
+    <h2>How the grade works</h2>
+    <p>The score is weighted out of 100, because a missing Content-Security-Policy is not the same size of problem as a missing Referrer-Policy. 90 or more is an A, 75 a B, 60 a C, 40 a D, and below 40 an F. The weights are a judgment call, and the checker shows the points on every row so you can disagree with them in the open rather than guess at a black box.</p>
+    <p>A few honest limits are worth stating plainly. The grade covers one response, the final one after redirects, and headers genuinely vary between a marketing page, an app page, an API route, and a 404. Cookie flags are not scored here, since they depend on which cookies that response happens to set; the <a href="/">full HTTP Inspector</a> flags missing HttpOnly, Secure, and SameSite per cookie. And no header grade is a security audit. It says nothing about authentication, injection, or your dependencies.</p>
+    <p>When you are ready to fix things, add the five easy headers first and re-check. Leave the Content-Security-Policy for last, run it in report-only mode until the reports are quiet, and only then enforce it. That order gets most sites to a B in an afternoon without risking an outage for the last letter.</p>
+  </section>
+
+  <section class="card content-card">
+    <h2>Questions people ask</h2>
+    <details class="faq-item"><summary>Which security headers does this checker grade?</summary>
+      <p>Six checks: Content-Security-Policy, Strict-Transport-Security (HSTS), frame protection (X-Frame-Options or a CSP frame-ancestors directive), X-Content-Type-Options, Referrer-Policy and Permissions-Policy. Cookie flags are not scored here, because they depend on which cookies a given response sets. The full HTTP Inspector flags those per cookie.</p></details>
+    <details class="faq-item"><summary>How is the grade calculated?</summary>
+      <p>The score is weighted out of 100 rather than a count of headers present: CSP 25, HSTS 20, frame protection 15, X-Content-Type-Options 15, Permissions-Policy 15 and Referrer-Policy 10. A header that is present but weak, like a short HSTS max-age or a CSP that still allows inline scripts, earns half its points. 90 or more is an A, 75 a B, 60 a C, 40 a D, and below that an F.</p></details>
+    <details class="faq-item"><summary>Can I paste the Content-Security-Policy fix straight into production?</summary>
+      <p>Please do not. The snippet is a strict starter, not a policy written for your site, so it will break inline scripts, external fonts, analytics and embeds until you allow them. Send it as Content-Security-Policy-Report-Only first, read what the reports show, adjust, and only then enforce it. The other five headers are safe to add as they are.</p></details>
+    <details class="faq-item"><summary>Does the checker store the URLs I check?</summary>
+      <p>No. The fetch runs on a Cloudflare Worker, the grading happens in your browser, and nothing about a check is written to a database or to localStorage. A shared link simply re-runs the check when someone opens it.</p></details>
+    <details class="faq-item"><summary>Why does my site grade differently on different pages?</summary>
+      <p>Headers are per response, not per site. A marketing page behind a CDN, an app page, an API route and a 404 can all come from different code with different headers. The checker grades the final response after redirects and says so when the status was not a normal page, so check the URLs your visitors actually load.</p></details>
+    <details class="faq-item"><summary>Is an A here proof that a site is secure?</summary>
+      <p>No. Headers are one cheap, worthwhile layer. They say nothing about authentication, injection, dependencies, or how the server itself is configured. Treat the grade as a checklist that takes an hour to fix, not as an audit.</p></details>
+  </section>
+
+  <section class="card content-card">
+    <h2>More from the HTTP Inspector</h2>
+    <p class="muted">This checker is one view of a deeper tool, and it uses the same engine.</p>
+    <ul class="more-links">
+      <li><a href="/">Inspect any URL</a>: status, every header grouped and searchable, timing, redirect chain, cookies, TLS certificate, DNS records, and subdomains.</li>
+      <li><a href="/?url=https%3A%2F%2Fhttp.avenash-kumar.com%2Fdemo%2Fredirect%2F3&amp;method=GET">See a redirect chain</a> hop by hop, with the status and location of each one.</li>
+      <li><a href="/">Webhook inbox</a>: create an endpoint, point GitHub or Stripe at it, and watch requests arrive live, with no public server of your own.</li>
+    </ul>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container">
+    <p>Built by <a href="https://www.avenash-kumar.com">Avenash Kumar</a>. Also try the <a href="/">HTTP Inspector</a> and the <a href="https://go.avenash-kumar.com">Edge URL Shortener</a>. Code is on <a href="https://github.com/AvenashKumar/http-inspector">GitHub</a>.</p>
+  </div>
+</footer>
+<script src="/headers-grade.js"></script>
+<script src="/headers-checker.js"></script>
+</body>
+</html>
