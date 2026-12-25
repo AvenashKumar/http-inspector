@@ -19,6 +19,17 @@ Check status, headers, timing, and redirects for any URL, from the server side, 
 - Share and reproduce panel: copy as cURL, copy as fetch, copy as Python, and Export JSON downloads the full inspection result. All three copy formats leave secret-bearing headers out
 - Import from cURL: paste a curl command and it fills the method, headers, and body. The pasted command is not saved anywhere
 - Light and dark mode, with a toggle that remembers your choice
+- A dedicated [security headers checker](https://http.avenash-kumar.com/security-headers-checker) at `/security-headers-checker`, described below
+
+## Security headers checker
+
+`/security-headers-checker` grades a URL from A to F on six checks: Content-Security-Policy, Strict-Transport-Security, frame protection (X-Frame-Options or a CSP frame-ancestors directive), X-Content-Type-Options, Referrer-Policy, and Permissions-Policy. It has no endpoint of its own. The page posts to the existing `POST /api/inspect`, so a check inherits that handler's SSRF protection, rate limits, and body caps, and the grading runs in the visitor's browser in `public/headers-grade.js`. Nothing about a check is stored, on the server or in localStorage.
+
+The score is weighted out of 100 (CSP 25, HSTS 20, frame protection 15, X-Content-Type-Options 15, Permissions-Policy 15, Referrer-Policy 10), and a header that is present but weak earns half points with an explanation. Present is not the same as working: a report-only CSP blocks nothing, a CSP that still allows inline scripts gives up much of its value, a short HSTS max-age leaves most visits unprotected, and a misspelled X-Frame-Options value is ignored by browsers. The page then offers one copy-paste snippet covering only the headers that need work, for Cloudflare Workers, nginx, Apache, or Express, with a plain warning to trial the CSP in report-only mode first.
+
+Cookie flags are deliberately not scored there, because they depend on which cookies a given response sets; the inspector's Cookies tab covers them. The grade is also for one response, the final one after redirects, and the page says so when the status was not a normal page or the body was not HTML.
+
+`public/sitemap.xml` lists both pages, and `public/robots.txt` points at it while keeping `/api/`, `/hook/`, `/ws/`, and `/demo/` out of crawlers. An inbox URL is the only thing protecting the requests inside it, so it should never be crawled.
 
 ## Honest limits
 
@@ -92,6 +103,14 @@ Do not paste tokens or account IDs in chat. Add them only in GitHub Secrets.
 
 The UI uses an improvised palette inspired by a clean premium style, not a copy of any other brand. Hero: deep midnight #0B1526 to indigo #3730A3. Primary: electric indigo #4F46E5. Accent: teal #2DD4BF. Headings: ink #0F172A. Font: Manrope. Light and dark mode are both included.
 
+## Tests
+
+The grading rules are pure functions, so they are tested without a browser or a network, using the built-in Node test runner:
+
+```bash
+npm run test:unit
+```
+
 ## E2E tests
 
 Playwright tests in `e2e/` run against the live site by default (`https://http.avenash-kumar.com`, override with `E2E_BASE_URL`):
@@ -103,3 +122,5 @@ npm run test:e2e
 ```
 
 They cover health, homepage and theme toggle, a real inspect of example.com, a 404 inspect, rejected and private URLs, the UI result and history, expandable history rows, an image preview instead of binary text, and the webhook inbox with expandable headers. The `E2E tests` workflow in `.github/workflows/e2e.yml` runs them on every push to main and on pull requests.
+
+`e2e/security-headers.spec.ts` covers what only a browser can prove about the checker: the page is served at its clean URL with its own metadata and FAQ schema, the demo page grades F with a fix for every platform, a shared check link re-runs, a private address is refused, the theme toggle is remembered, checks are not stored, and the sitemap and robots files cover the site without exposing inboxes.

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Every indexable page on this site. The demo endpoints, the API, and
+     webhook inboxes are deliberately left out, and robots.txt says so too:
+     an inbox URL is unguessable and should never be crawled or indexed. -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://http.avenash-kumar.com/</loc>
+    <changefreq>monthly</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://http.avenash-kumar.com/security-headers-checker</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.9</priority>
+  </url>
+</urlset>

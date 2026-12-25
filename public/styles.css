@@ -143,3 +143,54 @@ code{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddi
 .dns-list{margin:4px 0 8px;padding-left:20px}
 .body-meta{color:#94A3B8;font-size:13px}
 .truncated-note{color:#FBBF24;font-weight:700}
+
+/* Security headers checker. Everything here rides on the tokens at the top
+   of this file, so the light and dark themes both work without a second
+   palette. The grade colors are the one exception: a grade has to read as
+   good or bad at a glance in either theme, so each letter carries its own
+   background and a foreground checked against it. */
+.content-card{margin-top:0}
+.content-card p{max-width:78ch}
+.content-card a{color:var(--primary);font-weight:700}
+.grade-summary{display:flex;gap:20px;flex-wrap:wrap;align-items:center;margin:24px 0 8px}
+.grade-letter{display:flex;align-items:center;justify-content:center;width:104px;height:104px;flex:0 0 auto;border-radius:20px;font-size:58px;font-weight:800;line-height:1}
+.grade-a{background:#14532D;color:#DCFCE7}
+.grade-b{background:#365314;color:#ECFCCB}
+.grade-c{background:#713F12;color:#FEF9C3}
+.grade-d{background:#7C2D12;color:#FFEDD5}
+.grade-f{background:#7F1D1D;color:#FEE2E2}
+.grade-summary-text{flex:1;min-width:240px}
+.grade-score{color:var(--ink);font-size:24px;font-weight:800;margin:0}
+.grade-url{color:var(--ink);font-weight:700;overflow-wrap:anywhere;margin:4px 0}
+.grade-checks{margin-top:8px}
+.grade-check{border-top:1px solid var(--border);padding:18px 0}
+.grade-check p{margin:6px 0;max-width:88ch}
+.grade-check-head{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.grade-check-head h3{color:var(--ink);margin:0;font-size:18px}
+.grade-badge{border-radius:999px;padding:3px 12px;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.04em}
+.grade-badge-pass{background:#14532D;color:#DCFCE7}
+.grade-badge-warn{background:#713F12;color:#FEF9C3}
+.grade-badge-fail{background:#7F1D1D;color:#FEE2E2}
+.grade-points{color:var(--muted);font-weight:700;font-size:13px;margin-left:auto}
+.grade-value code,.grade-fix-line code{display:inline-block;font:500 13px ui-monospace,monospace;overflow-wrap:anywhere}
+details.grade-value summary{cursor:pointer;color:var(--primary);font-weight:700;font-size:14px}
+details.grade-value code{margin-top:8px}
+.grade-why{font-size:14px}
+.grade-fixes{margin-top:12px;border-top:1px solid var(--border);padding-top:18px}
+.grade-fixes h3{color:var(--ink);margin:0 0 4px}
+.grade-caution{background:var(--pale);border:1px solid var(--border);border-left:4px solid #D97706;border-radius:12px;padding:12px 16px;color:var(--ink);max-width:88ch}
+.snippet-block{background:var(--dark);color:#E2E8F0;border-radius:12px;padding:16px;overflow:auto;font:500 13px ui-monospace,monospace;white-space:pre;line-height:1.6}
+.grade-next{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:20px;border-top:1px solid var(--border);padding-top:18px}
+.grade-next p{width:100%;margin:4px 0 0}
+.headers-table-wrap{overflow-x:auto;margin:16px 0}
+.headers-table{width:100%;border-collapse:collapse;font-size:15px}
+.headers-table th,.headers-table td{border:1px solid var(--border);padding:10px 14px;text-align:left;vertical-align:top}
+.headers-table th{color:var(--ink);background:var(--bg)}
+.headers-table td strong{color:var(--ink)}
+.headers-table td:last-child{white-space:nowrap;font-weight:700;color:var(--ink)}
+.faq-item{border-top:1px solid var(--border);padding:12px 0}
+.faq-item summary{cursor:pointer;font-weight:700;color:var(--ink)}
+.faq-item p{margin:8px 0 4px}
+.more-links{padding-left:20px}
+.more-links li{margin:8px 0;max-width:78ch}
+@media(max-width:640px){.grade-letter{width:80px;height:80px;font-size:44px}.grade-points{margin-left:0}}

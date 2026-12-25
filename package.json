@@ -15,7 +15,8 @@
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "typecheck": "tsc --noEmit",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:unit": "node --test \"test/*.test.mjs\""
   },
   "type": "module",
   "version": "0.1.0"

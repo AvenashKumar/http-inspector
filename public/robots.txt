@@ -1,0 +1,12 @@
+# The tool pages are open to crawlers. The API, the demo endpoints, and
+# especially webhook inboxes are not: an inbox URL is the only thing
+# protecting the requests inside it, so it should never be crawled.
+User-agent: *
+Allow: /$
+Allow: /security-headers-checker
+Disallow: /api/
+Disallow: /hook/
+Disallow: /ws/
+Disallow: /demo/
+
+Sitemap: https://http.avenash-kumar.com/sitemap.xml
